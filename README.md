@@ -1,0 +1,135 @@
+# csv-to-json-converter
+
+A small, dependency-free command-line tool that converts CSV to JSON and
+JSON back to CSV, with sensible type inference.
+
+## Install
+
+Requires Python 3.10 or newer. No third-party packages — standard library only.
+
+```bash
+git clone https://github.com/shrullxander/csv-to-json-converter.git
+cd csv-to-json-converter
+# nothing to install
+python csv_to_json.py --help
+```
+
+## Usage
+
+### CSV → JSON
+
+```bash
+python csv_to_json.py data.csv
+python csv_to_json.py data.csv --out data.json
+python csv_to_json.py data.csv --out data.json --indent 4
+python csv_to_json.py data.tsv --delimiter $'\t' --out data.json
+```
+
+Input CSV:
+
+```csv
+name,age,active,score,note
+Ada,36,true,9.5,"loves, commas"
+Grace,,false,8,""
+```
+
+Output JSON:
+
+```json
+[
+  {
+    "name": "Ada",
+    "age": 36,
+    "active": true,
+    "score": 9.5,
+    "note": "loves, commas"
+  },
+  {
+    "name": "Grace",
+    "age": null,
+    "active": false,
+    "score": 8,
+    "note": null
+  }
+]
+```
+
+### JSON → CSV
+
+```bash
+python csv_to_json.py data.json --to-csv
+python csv_to_json.py data.json --to-csv --out data.csv
+python csv_to_json.py data.json --to-csv --delimiter ';'
+```
+
+The JSON input must be a top-level array of objects. Column order follows
+first appearance of each key. Values are written as:
+
+| JSON value | CSV cell |
+|---|---|
+| `null` | (empty) |
+| `true` / `false` | `true` / `false` |
+| numbers | as-is (`42`, `3.14`) |
+| nested object/array | compact JSON string |
+| string | as-is |
+
+### Round-trip
+
+```bash
+python csv_to_json.py data.csv --out data.json
+python csv_to_json.py data.json --to-csv --out back.csv
+diff data.csv back.csv   # identical for plain values
+```
+
+### Options
+
+| Flag | Description |
+|---|---|
+| `input` | Input file (required). CSV by default, JSON with `--to-csv`. |
+| `--out PATH` | Write to a file instead of stdout. |
+| `--to-csv` | Reverse mode: JSON array-of-objects → CSV. |
+| `--indent N` | JSON indent spaces (default `2`). |
+| `--delimiter C` | CSV field delimiter, exactly one character (default `,`). |
+| `--no-infer` | CSV → JSON: keep every cell a string (empty cells stay `""`). |
+| `--version` | Print version and exit. |
+
+### Type inference (CSV → JSON, on by default)
+
+| CSV cell | JSON value |
+|---|---|
+| empty | `null` |
+| `true` / `false` (any case) | boolean |
+| `42` | `42` (int) |
+| `3.14`, `1e3` | float |
+| anything else | string, unchanged |
+
+Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
+`007` or IDs like `00123` that inference would turn into numbers.
+
+## Honest limits
+
+- **CSV → JSON is lossy about types.** A CSV cell is just text; `007` becomes
+  `7` with inference on, and `1e3` becomes `1000.0`. Use `--no-infer` if the
+  original text matters.
+- **JSON → CSV needs an array of objects.** A bare object, a nested structure,
+  or a mixed array is rejected with an error — flatten your data first.
+- **Nested values become JSON strings in CSV.** An object or array inside a
+  JSON value is written as a compact JSON string in one cell, not expanded
+  into columns. A round-trip through CSV will not restore the original
+  nested type unless you parse that cell yourself.
+- **Ragged rows are rejected on extra fields, padded on missing ones.** A row
+  with more fields than the header is an error; a row with fewer fields gets
+  `null` for the missing columns. A header with duplicate column names is
+  rejected — duplicate names would silently drop data.
+- **Whole file in memory.** The entire input is loaded at once, so very large
+  files (gigabytes) will use a lot of RAM. There is no streaming mode.
+- **No schema validation.** The tool converts structure, it does not check
+  that values match any expected type or range.
+- **UTF-8 only.** Input is read as UTF-8 (a BOM is tolerated). Other
+  encodings (e.g. Latin-1, UTF-16) are not supported.
+- **Quoting follows Python's `csv` module** (RFC 4180 style). Exotic quoting
+  or unquoted embedded newlines outside quoted fields may fail.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
