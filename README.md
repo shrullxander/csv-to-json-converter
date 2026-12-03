@@ -22,8 +22,19 @@ python csv_to_json.py --help
 python csv_to_json.py data.csv
 python csv_to_json.py data.csv --out data.json
 python csv_to_json.py data.csv --out data.json --indent 4
-python csv_to_json.py data.tsv --delimiter $'\t' --out data.json
+python csv_to_json.py data.tsv --out data.json
 ```
+
+The delimiter is **auto-detected** (comma, semicolon, or tab) from the
+file's first lines, so `.csv`, `;`-separated, and `.tsv` files all work
+with no extra flag. Pass `--delimiter` to override the guess explicitly:
+
+```bash
+python csv_to_json.py data.tsv --delimiter $'\t' --out data.json
+python csv_to_json.py weird.csv --delimiter ';'   # force semicolon
+```
+
+A file with no delimiter at all (single column) converts as-is.
 
 Input CSV:
 
@@ -89,7 +100,7 @@ diff data.csv back.csv   # identical for plain values
 | `--out PATH` | Write to a file instead of stdout. |
 | `--to-csv` | Reverse mode: JSON array-of-objects → CSV. |
 | `--indent N` | JSON indent spaces (default `2`). |
-| `--delimiter C` | CSV field delimiter, exactly one character (default `,`). |
+| `--delimiter C` | CSV field delimiter, exactly one character. CSV → JSON: auto-detected (`,`, `;`, tab) when omitted. JSON → CSV: default `,`. |
 | `--no-infer` | CSV → JSON: keep every cell a string (empty cells stay `""`). |
 | `--version` | Print version and exit. |
 
@@ -101,6 +112,7 @@ diff data.csv back.csv   # identical for plain values
 | `true` / `false` (any case) | boolean |
 | `42` | `42` (int) |
 | `3.14`, `1e3` | float |
+| `nan`, `inf`, `1_000` | string, unchanged (not strict numbers) |
 | anything else | string, unchanged |
 
 Use `--no-infer` when your data must stay strings — e.g. ZIP codes like

@@ -3,15 +3,19 @@
 
 Usage:
     python csv_to_json.py input.csv [--out output.json] [--indent N]
-                            [--delimiter ,] [--no-infer]
+                            [--delimiter C] [--no-infer]
     python csv_to_json.py input.json --to-csv [--out output.csv]
-                            [--delimiter ,]
+                            [--delimiter C]
+
+CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
+the file when --delimiter is omitted; --delimiter overrides the guess.
 
 Type inference (CSV -> JSON, on by default):
     ""          -> null
     "true"/"false" (any case) -> boolean
     "42"        -> 42 (int), "3.14" -> 3.14 (float)
     anything else -> string (unchanged)
+    ("nan", "inf", "1_000" stay strings — they are not strict numbers.)
 
 With --no-infer every cell stays a string (empty cells stay "").
 
@@ -23,10 +27,18 @@ JSON -> CSV requires a top-level array of objects. Values are written as:
 import argparse
 import csv
 import json
+import math
+import re
 import sys
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
+
+#: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
+_CANDIDATE_DELIMITERS = (",", ";", "\t")
+
+_INT_RE = re.compile(r"^[+-]?\d+$")
+_FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
 
 
 class ConversionError(Exception):
@@ -35,7 +47,13 @@ class ConversionError(Exception):
 
 def infer_value(raw: str | None):
     """Infer the JSON type of one CSV cell. None (a missing field in a
-    short row) stays None."""
+    short row) stays None.
+
+    Only strict numeric spellings are converted: "nan"/"inf"/"Infinity"
+    stay strings (they would otherwise become float('nan') and be dumped
+    as bare NaN/Infinity, which is not valid JSON), and "1_000" stays a
+    string (int() would silently accept the underscores and yield 1000).
+    """
     if raw is None or raw == "":
         return None
     lowered = raw.lower()
@@ -43,25 +61,70 @@ def infer_value(raw: str | None):
         return True
     if lowered == "false":
         return False
-    try:
-        return int(raw)
-    except ValueError:
-        pass
-    try:
-        return float(raw)
-    except ValueError:
-        pass
+    if _INT_RE.match(raw):
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    if _FLOAT_RE.match(raw):
+        try:
+            value = float(raw)
+        except ValueError:
+            pass
+        else:
+            if math.isfinite(value):
+                return value
     return raw
 
 
-def read_csv(path: Path, delimiter: str, infer: bool) -> list[dict]:
-    """Read a CSV file into a list of dicts. Raises ConversionError."""
+def detect_delimiter(handle) -> str:
+    """Guess the delimiter of a CSV stream from its first lines.
+
+    Tries csv.Sniffer first, then a consistency heuristic (the delimiter
+    whose per-line count is highest and most uniform), and falls back to
+    "," when nothing looks delimited (e.g. a single-column file).
+    The stream is rewound to the start before returning.
+    """
+    sample = handle.read(8192)
+    handle.seek(0)
+    if not sample.strip():
+        return ","
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters="".join(_CANDIDATE_DELIMITERS))
+        if dialect.delimiter in _CANDIDATE_DELIMITERS:
+            return dialect.delimiter
+    except csv.Error:
+        pass
+    lines = [line for line in sample.splitlines() if line.strip()][:5]
+    best: str | None = None
+    best_score = 0.0
+    for delim in _CANDIDATE_DELIMITERS:
+        counts = [line.count(delim) for line in lines]
+        total = sum(counts)
+        if total == 0:
+            continue
+        # Prefer a delimiter present on every sampled line with a stable
+        # count; a stray delimiter inside one value scores poorly.
+        uniform = min(counts) / max(counts) if max(counts) else 0.0
+        score = total * uniform
+        if score > best_score:
+            best_score, best = score, delim
+    return best or ","
+
+
+def read_csv(path: Path, delimiter: str | None, infer: bool) -> list[dict]:
+    """Read a CSV file into a list of dicts. Raises ConversionError.
+
+    delimiter=None means auto-detect from the file's first lines.
+    """
     try:
         handle = path.open("r", encoding="utf-8-sig", newline="")
     except OSError as exc:
         raise ConversionError(f"cannot read input file: {exc.strerror or exc}") from exc
 
     with handle:
+        if delimiter is None:
+            delimiter = detect_delimiter(handle)
         try:
             reader = csv.DictReader(handle, delimiter=delimiter, strict=True)
             if reader.fieldnames is None:
@@ -194,8 +257,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="JSON indent spaces (default: 2)",
     )
     parser.add_argument(
-        "--delimiter", default=",",
-        help="CSV field delimiter (default: ',')",
+        "--delimiter", default=None,
+        help="CSV field delimiter, exactly one character "
+        "(CSV -> JSON: auto-detected when omitted; "
+        "JSON -> CSV: default ',')",
     )
     parser.add_argument(
         "--no-infer", action="store_true",
@@ -204,7 +269,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
-    if len(args.delimiter) != 1:
+    if args.delimiter is not None and len(args.delimiter) != 1:
         parser.error("--delimiter must be exactly one character")
     if args.indent < 0:
         parser.error("--indent must be 0 or greater")
@@ -223,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.to_csv:
             rows = read_json(in_path)
-            write_csv(rows, out_path, args.delimiter)
+            write_csv(rows, out_path, args.delimiter or ",")
         else:
             rows = read_csv(in_path, args.delimiter, infer=not args.no_infer)
             write_json(rows, out_path, args.indent)
