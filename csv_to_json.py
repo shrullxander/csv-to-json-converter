@@ -4,11 +4,20 @@
 Usage:
     python csv_to_json.py input.csv [--out output.json] [--indent N]
                             [--delimiter C] [--no-infer]
+                            [--limit N] [--offset N]
     python csv_to_json.py input.json --to-csv [--out output.csv]
-                            [--delimiter C]
+                            [--delimiter C] [--limit N] [--offset N]
 
 CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
 the file when --delimiter is omitted; --delimiter overrides the guess.
+
+--limit N converts at most N data rows; --offset N skips the first N
+data rows. Both are optional and combine (skip N, then take at most M).
+The header row is never counted. Negative values are rejected.
+
+Blank data rows — a completely empty line, a line holding only the
+delimiter (",,") or only whitespace — are skipped, not converted into
+an all-null object.
 
 Type inference (CSV -> JSON, on by default):
     ""          -> null
@@ -32,7 +41,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -152,12 +161,33 @@ def read_csv(path: Path, delimiter: str | None, infer: bool) -> list[dict]:
                         f"({len(reader.fieldnames)} columns); check for an "
                         f"unquoted delimiter inside a value"
                     )
+                # Skip blank data rows: the csv module already drops truly
+                # empty lines, but a line holding only delimiters (",,") or
+                # only whitespace still yields a row — every field empty or
+                # missing — which used to become a phantom all-null object
+                # ({"a": null, "b": null}) in the output. A row is blank
+                # only when *every* field is empty, so a row like "0,0"
+                # or `"",x` is kept.
+                if all(v is None or v.strip() == "" for v in row.values()):
+                    continue
                 if infer:
                     rows.append({k: infer_value(v) for k, v in row.items()})
                 else:
                     rows.append({k: ("" if v is None else v) for k, v in row.items()})
         except csv.Error as exc:
             raise ConversionError(f"malformed CSV: {exc}") from exc
+    return rows
+
+
+def apply_window(rows: list[dict], offset: int, limit: int | None) -> list[dict]:
+    """Keep rows[offset:offset + limit] (limit None means no cap).
+
+    The header row is never counted: offset/limit apply to data rows only.
+    """
+    if offset:
+        rows = rows[offset:]
+    if limit is not None:
+        rows = rows[:limit]
     return rows
 
 
@@ -266,6 +296,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-infer", action="store_true",
         help="CSV -> JSON: keep every cell a string (no type inference)",
     )
+    parser.add_argument(
+        "--limit", type=int, default=None, metavar="N",
+        help="convert at most N data rows (default: no limit)",
+    )
+    parser.add_argument(
+        "--offset", type=int, default=0, metavar="N",
+        help="skip the first N data rows (default: 0); "
+        "combines with --limit",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
@@ -273,6 +312,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--delimiter must be exactly one character")
     if args.indent < 0:
         parser.error("--indent must be 0 or greater")
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be 0 or greater")
+    if args.offset < 0:
+        parser.error("--offset must be 0 or greater")
     return args
 
 
@@ -288,9 +331,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.to_csv:
             rows = read_json(in_path)
+            rows = apply_window(rows, args.offset, args.limit)
             write_csv(rows, out_path, args.delimiter or ",")
         else:
             rows = read_csv(in_path, args.delimiter, infer=not args.no_infer)
+            rows = apply_window(rows, args.offset, args.limit)
             write_json(rows, out_path, args.indent)
     except ConversionError as exc:
         print(f"error: {exc}", file=sys.stderr)

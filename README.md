@@ -25,6 +25,19 @@ python csv_to_json.py data.csv --out data.json --indent 4
 python csv_to_json.py data.tsv --out data.json
 ```
 
+Limit how many rows convert, or skip the first rows — useful for paging
+through a large file or spot-checking the top of it:
+
+```bash
+python csv_to_json.py data.csv --limit 10            # first 10 data rows
+python csv_to_json.py data.csv --offset 100           # skip the first 100
+python csv_to_json.py data.csv --offset 100 --limit 10  # rows 101–110
+```
+
+`--limit` / `--offset` count data rows only (the header is never counted)
+and work in both directions, including `--to-csv`. `--limit 0` outputs an
+empty array / header-only CSV. Negative or non-integer values are rejected.
+
 The delimiter is **auto-detected** (comma, semicolon, or tab) from the
 file's first lines, so `.csv`, `;`-separated, and `.tsv` files all work
 with no extra flag. Pass `--delimiter` to override the guess explicitly:
@@ -102,6 +115,8 @@ diff data.csv back.csv   # identical for plain values
 | `--indent N` | JSON indent spaces (default `2`). |
 | `--delimiter C` | CSV field delimiter, exactly one character. CSV → JSON: auto-detected (`,`, `;`, tab) when omitted. JSON → CSV: default `,`. |
 | `--no-infer` | CSV → JSON: keep every cell a string (empty cells stay `""`). |
+| `--limit N` | Convert at most N data rows (default: no limit). Must be 0 or greater. |
+| `--offset N` | Skip the first N data rows (default: `0`). Combines with `--limit`. Must be 0 or greater. |
 | `--version` | Print version and exit. |
 
 ### Type inference (CSV → JSON, on by default)
@@ -133,6 +148,10 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
   with more fields than the header is an error; a row with fewer fields gets
   `null` for the missing columns. A header with duplicate column names is
   rejected — duplicate names would silently drop data.
+- **Blank data rows are skipped.** A completely empty line, a line holding
+  only the delimiter (`,,`), or a whitespace-only line produces no row in
+  the output. A row is blank only when *every* field is empty, so a row
+  like `0,0` or `"",x` is kept.
 - **Whole file in memory.** The entire input is loaded at once, so very large
   files (gigabytes) will use a lot of RAM. There is no streaming mode.
 - **No schema validation.** The tool converts structure, it does not check
