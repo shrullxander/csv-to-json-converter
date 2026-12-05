@@ -38,6 +38,45 @@ python csv_to_json.py data.csv --offset 100 --limit 10  # rows 101–110
 and work in both directions, including `--to-csv`. `--limit 0` outputs an
 empty array / header-only CSV. Negative or non-integer values are rejected.
 
+### Nested JSON output (`--nested`)
+
+Dot-notation headers become nested objects — handy for config-like CSVs:
+
+```bash
+python csv_to_json.py users.csv --nested
+```
+
+Input CSV:
+
+```csv
+user.name,user.age,address.city,address.zip
+Ada,36,Paris,75001
+```
+
+Output JSON:
+
+```json
+[
+  {
+    "user": {
+      "name": "Ada",
+      "age": 36
+    },
+    "address": {
+      "city": "Paris",
+      "zip": 75001
+    }
+  }
+]
+```
+
+Nesting works at any depth (`a.b.c`), mixes with flat headers, and
+combines with `--limit` / `--offset` / `--no-infer`. Headers that would
+collide — both `a` and `a.b`, or `a.b` and `a.b.c` where `a.b` holds a
+value — are rejected with a clear error, as are empty segments (`a..b`,
+`.a`, `a.`). `--nested` is CSV → JSON only; with `--to-csv` it is a
+usage error.
+
 The delimiter is **auto-detected** (comma, semicolon, or tab) from the
 file's first lines, so `.csv`, `;`-separated, and `.tsv` files all work
 with no extra flag. Pass `--delimiter` to override the guess explicitly:
@@ -117,13 +156,14 @@ diff data.csv back.csv   # identical for plain values
 | `--no-infer` | CSV → JSON: keep every cell a string (empty cells stay `""`). |
 | `--limit N` | Convert at most N data rows (default: no limit). Must be 0 or greater. |
 | `--offset N` | Skip the first N data rows (default: `0`). Combines with `--limit`. Must be 0 or greater. |
+| `--nested` | CSV → JSON: turn dot-notation headers into nested objects. Not valid with `--to-csv`. |
 | `--version` | Print version and exit. |
 
 ### Type inference (CSV → JSON, on by default)
 
 | CSV cell | JSON value |
 |---|---|
-| empty | `null` |
+| empty (or only whitespace) | `null` |
 | `true` / `false` (any case) | boolean |
 | `42` | `42` (int) |
 | `3.14`, `1e3` | float |

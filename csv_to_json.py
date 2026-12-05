@@ -4,7 +4,7 @@
 Usage:
     python csv_to_json.py input.csv [--out output.json] [--indent N]
                             [--delimiter C] [--no-infer]
-                            [--limit N] [--offset N]
+                            [--limit N] [--offset N] [--nested]
     python csv_to_json.py input.json --to-csv [--out output.csv]
                             [--delimiter C] [--limit N] [--offset N]
 
@@ -25,8 +25,16 @@ Type inference (CSV -> JSON, on by default):
     "42"        -> 42 (int), "3.14" -> 3.14 (float)
     anything else -> string (unchanged)
     ("nan", "inf", "1_000" stay strings — they are not strict numbers.)
+    (A cell holding only whitespace counts as empty, like "" — the same
+    rule the blank-row check already uses.)
 
 With --no-infer every cell stays a string (empty cells stay "").
+
+With --nested, dot-notation headers become nested objects:
+    user.name,user.age,city  ->  {"user": {"name": ..., "age": ...},
+                                  "city": ...}
+Headers that would collide (both "a" and "a.b") or hold an empty
+segment ("a..b", ".a", "a.") are rejected with a clear error.
 
 JSON -> CSV requires a top-level array of objects. Values are written as:
     null -> "", true/false -> "true"/"false", numbers as-is,
@@ -41,7 +49,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -170,13 +178,68 @@ def read_csv(path: Path, delimiter: str | None, infer: bool) -> list[dict]:
                 # or `"",x` is kept.
                 if all(v is None or v.strip() == "" for v in row.values()):
                     continue
+                # A cell holding only whitespace is empty, like an empty
+                # cell: the blank-row check above already treats such
+                # rows as blank, but a whitespace-only cell in a
+                # non-blank row used to survive as " " (a string) while
+                # an empty cell became null. Normalise first so both
+                # paths agree; values with real content (even " x ")
+                # are left untouched.
+                clean = {k: ("" if v is None or v.strip() == "" else v)
+                         for k, v in row.items()}
                 if infer:
-                    rows.append({k: infer_value(v) for k, v in row.items()})
+                    rows.append({k: infer_value(v) for k, v in clean.items()})
                 else:
-                    rows.append({k: ("" if v is None else v) for k, v in row.items()})
+                    rows.append(clean)
         except csv.Error as exc:
             raise ConversionError(f"malformed CSV: {exc}") from exc
     return rows
+
+
+_MISSING = object()  # sentinel: "key not present yet" for nest_row()
+
+
+def nest_row(row: dict) -> dict:
+    """Turn one flat row with dot-notation headers into nested objects.
+
+    ``{"user.name": "Ada", "user.age": 36, "city": "Paris"}`` becomes
+    ``{"user": {"name": "Ada", "age": 36}, "city": "Paris"}``. Raises
+    ConversionError on an empty segment (``"a..b"``, ``".a"``, ``"a."``)
+    or on headers that collide — ``"a"`` together with ``"a.b"`` would
+    need ``"a"`` to be both a value and an object.
+    """
+    out: dict = {}
+    for key, value in row.items():
+        parts = key.split(".")
+        if any(part == "" for part in parts):
+            raise ConversionError(
+                f"invalid nested key {key!r}: empty segment in dotted "
+                f"header (from --nested); check the header row"
+            )
+        target = out
+        for part in parts[:-1]:
+            existing = target.get(part, _MISSING)
+            if existing is _MISSING:
+                target[part] = {}
+            elif not isinstance(existing, dict):
+                raise ConversionError(
+                    f"conflicting nested keys: {key!r} needs {part!r} to "
+                    f"be an object, but it already holds a value"
+                )
+            target = target[part]
+        leaf = parts[-1]
+        if leaf in target:
+            raise ConversionError(
+                f"conflicting nested keys: {key!r} collides with an "
+                f"earlier header"
+            )
+        target[leaf] = value
+    return out
+
+
+def nest_rows(rows: list[dict]) -> list[dict]:
+    """Apply nest_row() to every row (CSV -> JSON with --nested)."""
+    return [nest_row(row) for row in rows]
 
 
 def apply_window(rows: list[dict], offset: int, limit: int | None) -> list[dict]:
@@ -301,6 +364,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="convert at most N data rows (default: no limit)",
     )
     parser.add_argument(
+        "--nested", action="store_true",
+        help="CSV -> JSON: turn dot-notation headers into nested objects "
+             "(e.g. user.name -> {\"user\": {\"name\": ...}}); "
+             "not valid with --to-csv",
+    )
+    parser.add_argument(
         "--offset", type=int, default=0, metavar="N",
         help="skip the first N data rows (default: 0); "
         "combines with --limit",
@@ -316,6 +385,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--limit must be 0 or greater")
     if args.offset < 0:
         parser.error("--offset must be 0 or greater")
+    if args.nested and args.to_csv:
+        parser.error("--nested only applies to CSV -> JSON, not --to-csv")
     return args
 
 
@@ -335,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
             write_csv(rows, out_path, args.delimiter or ",")
         else:
             rows = read_csv(in_path, args.delimiter, infer=not args.no_infer)
+            if args.nested:
+                rows = nest_rows(rows)
             rows = apply_window(rows, args.offset, args.limit)
             write_json(rows, out_path, args.indent)
     except ConversionError as exc:

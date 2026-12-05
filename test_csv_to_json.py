@@ -129,6 +129,101 @@ def _write(text):
     return path
 
 
+class NestedTests(unittest.TestCase):
+    def test_basic_nesting(self):
+        rows = csv_to_json.read_csv(
+            _write("user.name,user.age,city\nAda,36,Paris\n"), None, True)
+        self.assertEqual(csv_to_json.nest_rows(rows),
+                         [{"user": {"name": "Ada", "age": 36},
+                           "city": "Paris"}])
+
+    def test_deep_nesting(self):
+        rows = csv_to_json.read_csv(
+            _write("a.b.c,a.b.d,a.x\n1,2,3\n"), None, True)
+        self.assertEqual(csv_to_json.nest_rows(rows),
+                         [{"a": {"b": {"c": 1, "d": 2}, "x": 3}}])
+
+    def test_nested_with_no_infer_keeps_strings(self):
+        rows = csv_to_json.read_csv(
+            _write("user.age\n36\n"), None, False)
+        self.assertEqual(csv_to_json.nest_rows(rows),
+                         [{"user": {"age": "36"}}])
+
+    def test_conflict_scalar_then_object(self):
+        rows = csv_to_json.read_csv(_write("a,a.b\n1,2\n"), None, True)
+        with self.assertRaisesRegex(csv_to_json.ConversionError,
+                                    "conflicting nested keys"):
+            csv_to_json.nest_rows(rows)
+
+    def test_conflict_object_then_scalar(self):
+        rows = csv_to_json.read_csv(_write("a.b,a\n2,1\n"), None, True)
+        with self.assertRaisesRegex(csv_to_json.ConversionError,
+                                    "conflicting nested keys"):
+            csv_to_json.nest_rows(rows)
+
+    def test_conflict_leaf_is_object(self):
+        rows = csv_to_json.read_csv(_write("a.b.c,a.b\n1,2\n"), None, True)
+        with self.assertRaisesRegex(csv_to_json.ConversionError,
+                                    "conflicting nested keys"):
+            csv_to_json.nest_rows(rows)
+
+    def test_empty_segment_rejected(self):
+        for header in ("a..b", ".a", "a."):
+            rows = csv_to_json.read_csv(_write(f"{header}\n1\n"), None, True)
+            with self.assertRaisesRegex(csv_to_json.ConversionError,
+                                        "empty segment"):
+                csv_to_json.nest_rows(rows)
+
+    def test_nested_cli(self):
+        path = _write("user.name,user.age,city\nAda,36,Paris\nGrace,28,Rome\n")
+        code, out, err = run_cli(str(path), "--nested")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out),
+                         [{"user": {"name": "Ada", "age": 36}, "city": "Paris"},
+                          {"user": {"name": "Grace", "age": 28}, "city": "Rome"}])
+
+    def test_nested_with_window(self):
+        path = _write("user.name\nAda\nGrace\nAlan\n")
+        code, out, err = run_cli(str(path), "--nested", "--offset", "1",
+                                 "--limit", "1")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [{"user": {"name": "Grace"}}])
+
+    def test_nested_with_to_csv_rejected(self):
+        path = _write("a.b\n1\n")
+        code, _, err = run_cli(str(path), "--nested", "--to-csv")
+        self.assertEqual(code, 2)
+        self.assertIn("--nested only applies to CSV -> JSON", err)
+
+    def test_nested_conflict_cli_error(self):
+        path = _write("a,a.b\n1,2\n")
+        code, _, err = run_cli(str(path), "--nested")
+        self.assertEqual(code, 1)
+        self.assertIn("conflicting nested keys", err)
+
+
+class WhitespaceCellTests(unittest.TestCase):
+    def test_whitespace_only_cell_is_null(self):
+        # An empty cell becomes null; a whitespace-only cell used to
+        # survive as " " — same emptiness, same result now.
+        rows = csv_to_json.read_csv(_write("a,b\n ,2\n"), None, True)
+        self.assertEqual(rows, [{"a": None, "b": 2}])
+
+    def test_whitespace_only_cell_no_infer(self):
+        rows = csv_to_json.read_csv(_write("a,b\n ,2\n"), None, False)
+        self.assertEqual(rows, [{"a": "", "b": "2"}])
+
+    def test_tab_only_cell_is_null(self):
+        rows = csv_to_json.read_csv(_write("a,b\n\t,2\n"), None, True)
+        self.assertEqual(rows, [{"a": None, "b": 2}])
+
+    def test_value_with_surrounding_spaces_kept(self):
+        # Only *entirely* whitespace cells are emptied; " x " keeps
+        # its spaces.
+        rows = csv_to_json.read_csv(_write("a\n x \n"), None, True)
+        self.assertEqual(rows, [{"a": " x "}])
+
+
 class RegressionTests(unittest.TestCase):
     def test_basic_conversion_and_inference(self):
         rows = csv_to_json.read_csv(
