@@ -5,11 +5,20 @@ Usage:
     python csv_to_json.py input.csv [--out output.json] [--indent N]
                             [--delimiter C] [--no-infer]
                             [--limit N] [--offset N] [--nested]
+    python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
+                            [--no-infer] [--limit N] [--offset N] [--nested]
     python csv_to_json.py input.json --to-csv [--out output.csv]
                             [--delimiter C] [--limit N] [--offset N]
 
 CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
 the file when --delimiter is omitted; --delimiter overrides the guess.
+
+An .xlsx file (Excel workbook) is also accepted as CSV -> JSON input:
+the active sheet is read (or the one named by --sheet), its first row
+is the header, and cells keep their native types — numbers stay
+numbers, booleans stay booleans, dates become ISO-8601 strings (JSON
+has no date type). Reading .xlsx needs the optional openpyxl package.
+--delimiter does not apply to .xlsx input.
 
 --limit N converts at most N data rows; --offset N skips the first N
 data rows. Both are optional and combine (skip N, then take at most M).
@@ -43,13 +52,14 @@ JSON -> CSV requires a top-level array of objects. Values are written as:
 
 import argparse
 import csv
+import datetime
 import json
 import math
 import re
 import sys
 from pathlib import Path
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -146,11 +156,15 @@ def read_csv(path: Path, delimiter: str | None, infer: bool) -> list[dict]:
             reader = csv.DictReader(handle, delimiter=delimiter, strict=True)
             if reader.fieldnames is None:
                 raise ConversionError("input file is empty (no header row found)")
-            if any(name is None or name == "" for name in reader.fieldnames):
-                raise ConversionError(
-                    "header row contains an empty column name; "
-                    "check the delimiter and the header"
-                )
+            for i, name in enumerate(reader.fieldnames):
+                # A whitespace-only column name is an empty name too: it
+                # used to slip through (only "" was rejected) and become
+                # a " " key in the output.
+                if name is None or name.strip() == "":
+                    raise ConversionError(
+                        "header row contains an empty column name "
+                        f"(column {i + 1}); check the delimiter and the header"
+                    )
             if len(set(reader.fieldnames)) != len(reader.fieldnames):
                 dupes = sorted({
                     name
@@ -197,6 +211,116 @@ def read_csv(path: Path, delimiter: str | None, infer: bool) -> list[dict]:
 
 
 _MISSING = object()  # sentinel: "key not present yet" for nest_row()
+
+
+def _xlsx_cell_string(value):
+    """Render one .xlsx cell value as a string (--no-infer mode).
+
+    Booleans become "true"/"false" (matching CSV --no-infer, where the
+    cell text "true" stays "true"), dates/times become ISO-8601 strings,
+    everything else uses str(). Empty cells are "".
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (datetime.datetime, datetime.date,
+                          datetime.time)):
+        return value.isoformat()
+    return str(value)
+
+
+def _xlsx_header_cell(value, column: int) -> str:
+    """One header cell of an .xlsx sheet as a column name.
+
+    Numeric headers become their str() ("2020"); empty or
+    whitespace-only headers are an error, like the CSV path.
+    """
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        raise ConversionError(
+            "header row contains an empty column name "
+            f"(column {column + 1}); check the sheet's first row"
+        )
+    return value if isinstance(value, str) else str(value)
+
+
+def read_xlsx(path: Path, sheet: str | None, infer: bool) -> list[dict]:
+    """Read an .xlsx workbook into a list of dicts. Raises ConversionError.
+
+    The active sheet is read, or *sheet* when named. Same row model as
+    read_csv: the first row is the header, blank rows are skipped,
+    short rows are padded with null, long rows are an error, and
+    duplicate/empty header names are an error. Cell values keep their
+    native types (numbers, booleans, strings); dates/times become
+    ISO-8601 strings, since JSON has no date type. Requires the
+    optional openpyxl package.
+    """
+    try:
+        import openpyxl
+    except ImportError:
+        raise ConversionError(
+            "reading .xlsx files needs the 'openpyxl' package "
+            "(pip install openpyxl)"
+        ) from None
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except OSError as exc:
+        raise ConversionError(
+            f"cannot read input file: {exc.strerror or exc}") from exc
+    except Exception as exc:
+        raise ConversionError(f"cannot read .xlsx file: {exc}") from exc
+    if sheet is not None:
+        if sheet not in wb.sheetnames:
+            raise ConversionError(
+                f"sheet {sheet!r} not found in {path.name}; available "
+                f"sheets: {', '.join(wb.sheetnames)}"
+            )
+        ws = wb[sheet]
+    else:
+        ws = wb.active
+    if ws is None:
+        raise ConversionError(f".xlsx file {path.name} has no sheets")
+
+    rows_iter = ws.iter_rows(values_only=True)
+    try:
+        header = next(rows_iter)
+    except StopIteration:
+        raise ConversionError("input file is empty (no header row found)")
+    fieldnames = [_xlsx_header_cell(c, i) for i, c in enumerate(header)]
+    if len(set(fieldnames)) != len(fieldnames):
+        dupes = sorted({name for name in fieldnames
+                        if fieldnames.count(name) > 1})
+        raise ConversionError(
+            "header row contains duplicate column name(s): "
+            + ", ".join(dupes)
+        )
+    rows: list[dict] = []
+    for line_no, values in enumerate(rows_iter, start=2):
+        values = list(values)
+        if len(values) > len(fieldnames):
+            raise ConversionError(
+                f"line {line_no}: row has more fields than the header "
+                f"({len(fieldnames)} columns)"
+            )
+        values += [None] * (len(fieldnames) - len(values))
+        if all(v is None or (isinstance(v, str) and v.strip() == "")
+               for v in values):
+            continue
+        clean: dict = {}
+        for name, v in zip(fieldnames, values):
+            if v is None or (isinstance(v, str) and v.strip() == ""):
+                clean[name] = ""
+            elif isinstance(v, (datetime.datetime, datetime.date,
+                                datetime.time)):
+                clean[name] = v.isoformat()
+            else:
+                clean[name] = v
+        if infer:
+            rows.append({k: (infer_value(v) if isinstance(v, str) else v)
+                         for k, v in clean.items()})
+        else:
+            rows.append({k: _xlsx_cell_string(v) for k, v in clean.items()})
+    return rows
 
 
 def nest_row(row: dict) -> dict:
@@ -370,6 +494,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "not valid with --to-csv",
     )
     parser.add_argument(
+        "--sheet", metavar="NAME", default=None,
+        help=".xlsx input: read this sheet instead of the active sheet",
+    )
+    parser.add_argument(
         "--offset", type=int, default=0, metavar="N",
         help="skip the first N data rows (default: 0); "
         "combines with --limit",
@@ -387,6 +515,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--offset must be 0 or greater")
     if args.nested and args.to_csv:
         parser.error("--nested only applies to CSV -> JSON, not --to-csv")
+    is_xlsx = args.input.lower().endswith(".xlsx")
+    if is_xlsx and args.to_csv:
+        parser.error("--to-csv needs a JSON file; .xlsx input is "
+                     "for CSV -> JSON (drop --to-csv)")
+    if is_xlsx and args.delimiter is not None:
+        parser.error("--delimiter does not apply to .xlsx input")
+    if args.sheet is not None and not is_xlsx:
+        parser.error("--sheet only applies to .xlsx input")
     return args
 
 
@@ -405,7 +541,10 @@ def main(argv: list[str] | None = None) -> int:
             rows = apply_window(rows, args.offset, args.limit)
             write_csv(rows, out_path, args.delimiter or ",")
         else:
-            rows = read_csv(in_path, args.delimiter, infer=not args.no_infer)
+            if in_path.suffix.lower() == ".xlsx":
+                rows = read_xlsx(in_path, args.sheet, infer=not args.no_infer)
+            else:
+                rows = read_csv(in_path, args.delimiter, infer=not args.no_infer)
             if args.nested:
                 rows = nest_rows(rows)
             rows = apply_window(rows, args.offset, args.limit)

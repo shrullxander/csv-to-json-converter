@@ -19,6 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import csv_to_json  # noqa: E402
 
+try:
+    import openpyxl
+    HAS_OPENPYXL = True
+except ImportError:
+    HAS_OPENPYXL = False
+
 SAMPLE = "name,age,active\nAda,36,true\nGrace,28,false\nAlan,41,true\nMarie,33,false\n"
 
 
@@ -279,6 +285,125 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(csv_to_json.apply_window(rows, 2, 2),
                          [{"n": 2}, {"n": 3}])
         self.assertEqual(csv_to_json.apply_window(rows, 5, None), [])
+
+    def test_whitespace_only_header_rejected(self):
+        # Regression: a header of "a, ,c" used to pass the empty-name
+        # check (only "" was rejected) and produce a " " key.
+        with self.assertRaisesRegex(csv_to_json.ConversionError,
+                                    "empty column name"):
+            csv_to_json.read_csv(_write("a, ,c\n1,2,3\n"), None, True)
+
+
+@unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+class XlsxTests(unittest.TestCase):
+    """Excel .xlsx input (v1.4.0, optional openpyxl dependency)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_xlsx(self, sheets, name="data.xlsx"):
+        """sheets: {sheet_name: [row, ...]}; returns the file path."""
+        wb = openpyxl.Workbook()
+        first = True
+        for title, rows in sheets.items():
+            ws = wb.active if first else wb.create_sheet(title)
+            ws.title = title
+            for row in rows:
+                ws.append(row)
+            first = False
+        path = self.dir / name
+        wb.save(path)
+        return str(path)
+
+    def _convert(self, path, *extra):
+        code, out, err = run_cli(path, *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def test_basic_xlsx_keeps_native_types(self):
+        import datetime
+        path = self._write_xlsx({"Sheet": [
+            ["name", "age", "active", "score", "joined", "note"],
+            ["Ada", 36, True, 9.5, datetime.date(2026, 12, 6), None],
+            ["Grace", 28, False, 8, datetime.date(2026, 1, 2), "hi"],
+        ]})
+        rows = self._convert(path)
+        # NOTE: Excel stores dates as datetimes, so a date cell comes
+        # back as midnight datetime -> "2026-12-06T00:00:00".
+        self.assertEqual(rows, [
+            {"name": "Ada", "age": 36, "active": True, "score": 9.5,
+             "joined": "2026-12-06T00:00:00", "note": None},
+            {"name": "Grace", "age": 28, "active": False, "score": 8,
+             "joined": "2026-01-02T00:00:00", "note": "hi"},
+        ])
+
+    def test_xlsx_blank_rows_skipped_and_short_rows_padded(self):
+        path = self._write_xlsx({"Sheet": [
+            ["a", "b", "c"],
+            [1, 2, 3],
+            [None, None, None],
+            [4, 5],
+        ]})
+        self.assertEqual(self._convert(path), [
+            {"a": 1, "b": 2, "c": 3},
+            {"a": 4, "b": 5, "c": None},
+        ])
+
+    def test_xlsx_nested_and_window(self):
+        path = self._write_xlsx({"Sheet": [
+            ["user.name", "user.age", "city"],
+            ["Ada", 36, "Paris"],
+            ["Grace", 28, "Lyon"],
+        ]})
+        rows = self._convert(path, "--nested", "--limit", "1")
+        self.assertEqual(rows, [
+            {"user": {"name": "Ada", "age": 36}, "city": "Paris"}])
+
+    def test_xlsx_no_infer_stringifies(self):
+        import datetime
+        path = self._write_xlsx({"Sheet": [
+            ["n", "flag", "when"],
+            [42, True, datetime.date(2026, 12, 6)],
+        ]})
+        self.assertEqual(self._convert(path, "--no-infer"), [
+            {"n": "42", "flag": "true", "when": "2026-12-06T00:00:00"}])
+
+    def test_xlsx_sheet_selection(self):
+        path = self._write_xlsx({
+            "First": [["a"], [1]],
+            "Second": [["b"], [2]],
+        })
+        self.assertEqual(self._convert(path, "--sheet", "Second"),
+                         [{"b": 2}])
+        # Default is the active (first) sheet.
+        self.assertEqual(self._convert(path), [{"a": 1}])
+
+    def test_xlsx_missing_sheet(self):
+        path = self._write_xlsx({"Only": [["a"], [1]]})
+        code, _, err = run_cli(path, "--sheet", "Nope")
+        self.assertEqual(code, 1)
+        self.assertIn("sheet 'Nope' not found", err)
+        self.assertIn("Only", err)
+
+    def test_xlsx_rejects_delimiter_and_to_csv(self):
+        path = self._write_xlsx({"Sheet": [["a"], [1]]})
+        code, _, err = run_cli(path, "--delimiter", ";")
+        self.assertEqual(code, 2)
+        self.assertIn("--delimiter does not apply to .xlsx", err)
+        code, _, err = run_cli(path, "--to-csv")
+        self.assertEqual(code, 2)
+        self.assertIn("--to-csv needs a JSON file", err)
+
+    def test_sheet_flag_needs_xlsx(self):
+        csv_path = self.dir / "data.csv"
+        csv_path.write_text("a\n1\n", encoding="utf-8")
+        code, _, err = run_cli(str(csv_path), "--sheet", "Sheet1")
+        self.assertEqual(code, 2)
+        self.assertIn("--sheet only applies to .xlsx", err)
 
 
 if __name__ == "__main__":

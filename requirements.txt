@@ -1,2 +1,3 @@
-# No third-party dependencies — Python 3.10+ standard library only.
-# This file is intentionally empty.
+# openpyxl is optional: only needed to read Excel .xlsx files.
+# The CSV <-> JSON core works with the standard library alone.
+openpyxl==3.1.2

@@ -1,17 +1,16 @@
 # csv-to-json-converter
 
-A small, dependency-free command-line tool that converts CSV to JSON and
-JSON back to CSV, with sensible type inference.
+A small command-line tool that converts CSV to JSON and JSON back to
+CSV, with sensible type inference. It also reads Excel `.xlsx` files
+(needs the optional `openpyxl` package).
 
 ## Install
 
-Requires Python 3.10 or newer. No third-party packages — standard library only.
+Requires Python 3.10 or newer. No third-party packages for the CSV ↔
+JSON core — standard library only. For `.xlsx` input:
 
 ```bash
-git clone https://github.com/shrullxander/csv-to-json-converter.git
-cd csv-to-json-converter
-# nothing to install
-python csv_to_json.py --help
+pip install -r requirements.txt   # openpyxl, optional
 ```
 
 ## Usage
@@ -24,6 +23,24 @@ python csv_to_json.py data.csv --out data.json
 python csv_to_json.py data.csv --out data.json --indent 4
 python csv_to_json.py data.tsv --out data.json
 ```
+
+### Excel `.xlsx` input
+
+```bash
+python csv_to_json.py data.xlsx
+python csv_to_json.py data.xlsx --sheet "Sales Q4" --out data.json
+python csv_to_json.py data.xlsx --nested --limit 10
+```
+
+The active sheet is read by default (`--sheet NAME` picks another).
+The first row is the header; cells keep their native types — numbers
+stay numbers, booleans stay booleans — and dates/times become
+ISO-8601 strings (`2026-12-06T00:00:00`), since JSON has no date type.
+Blank rows are skipped, short rows are padded with `null`, and long
+rows are an error, exactly like CSV input. `--nested`, `--limit`,
+`--offset`, and `--no-infer` all work with `.xlsx`. Reading workbooks
+needs `openpyxl` (`pip install -r requirements.txt`); `--delimiter`
+does not apply to `.xlsx` input, and `--to-csv` needs a JSON file.
 
 Limit how many rows convert, or skip the first rows — useful for paging
 through a large file or spot-checking the top of it:
@@ -157,6 +174,7 @@ diff data.csv back.csv   # identical for plain values
 | `--limit N` | Convert at most N data rows (default: no limit). Must be 0 or greater. |
 | `--offset N` | Skip the first N data rows (default: `0`). Combines with `--limit`. Must be 0 or greater. |
 | `--nested` | CSV → JSON: turn dot-notation headers into nested objects. Not valid with `--to-csv`. |
+| `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 
 ### Type inference (CSV → JSON, on by default)
@@ -184,6 +202,9 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
   JSON value is written as a compact JSON string in one cell, not expanded
   into columns. A round-trip through CSV will not restore the original
   nested type unless you parse that cell yourself.
+- **`.xlsx` reads the active sheet (or `--sheet`), values only.** Dates
+  become ISO-8601 strings; formulas read their last calculated value
+  (`data_only=True`), and charts/images are ignored. Needs `openpyxl`.
 - **Ragged rows are rejected on extra fields, padded on missing ones.** A row
   with more fields than the header is an error; a row with fewer fields gets
   `null` for the missing columns. A header with duplicate column names is
