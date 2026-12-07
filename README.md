@@ -55,6 +55,19 @@ python csv_to_json.py data.csv --offset 100 --limit 10  # rows 101–110
 and work in both directions, including `--to-csv`. `--limit 0` outputs an
 empty array / header-only CSV. Negative or non-integer values are rejected.
 
+Output only the columns you need, in the order you name them:
+
+```bash
+python csv_to_json.py data.csv --columns city,name   # [{"city": ...}, ...]
+python csv_to_json.py data.json --to-csv --columns c,a
+```
+
+`--columns A,B` works for CSV, `.xlsx`, and `--to-csv` alike. Names must
+match the header (or the JSON keys for `--to-csv`); an unknown name is an
+error that lists the available columns. With `--nested`, names refer to
+the flat header before nesting. Column names containing a comma cannot
+be selected this way.
+
 ### Nested JSON output (`--nested`)
 
 Dot-notation headers become nested objects — handy for config-like CSVs:
@@ -174,6 +187,7 @@ diff data.csv back.csv   # identical for plain values
 | `--limit N` | Convert at most N data rows (default: no limit). Must be 0 or greater. |
 | `--offset N` | Skip the first N data rows (default: `0`). Combines with `--limit`. Must be 0 or greater. |
 | `--nested` | CSV → JSON: turn dot-notation headers into nested objects. Not valid with `--to-csv`. |
+| `--columns A,B` | Output only these columns, in this order (names must match the header, or the JSON keys for `--to-csv`; with `--nested`, names refer to the flat header). |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 

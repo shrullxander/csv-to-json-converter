@@ -406,5 +406,113 @@ class XlsxTests(unittest.TestCase):
         self.assertIn("--sheet only applies to .xlsx", err)
 
 
+class ColumnsTests(unittest.TestCase):
+    """--columns (v1.5.0): output only the named columns, in order."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return out
+
+    def test_select_subset_and_reorder_csv(self):
+        path = self.dir / "data.csv"
+        path.write_text("a,b,c\n1,2,3\n4,5,6\n", encoding="utf-8")
+        rows = json.loads(self._convert(path, "--columns", "c,a"))
+        self.assertEqual(rows, [{"c": 3, "a": 1}, {"c": 6, "a": 4}])
+        self.assertEqual([list(r) for r in rows], [["c", "a"], ["c", "a"]])
+
+    def test_unknown_column_rejected_with_available_list(self):
+        path = self.dir / "data.csv"
+        path.write_text("a,b\n1,2\n", encoding="utf-8")
+        code, _, err = run_cli(str(path), "--columns", "a,zz")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown column(s): zz", err)
+        self.assertIn("available columns: a, b", err)
+
+    def test_empty_name_rejected(self):
+        path = self.dir / "data.csv"
+        path.write_text("a,b\n1,2\n", encoding="utf-8")
+        code, _, err = run_cli(str(path), "--columns", "a,,b")
+        self.assertEqual(code, 2)
+        self.assertIn("--columns must not contain empty names", err)
+
+    def test_repeated_name_kept_once(self):
+        path = self.dir / "data.csv"
+        path.write_text("a,b\n1,2\n", encoding="utf-8")
+        rows = json.loads(self._convert(path, "--columns", "b,a,b"))
+        self.assertEqual(rows, [{"b": 2, "a": 1}])
+
+    def test_columns_with_nested_selects_flat_first(self):
+        path = self.dir / "data.csv"
+        path.write_text("user.name,user.age,city\nAda,36,Paris\n",
+                        encoding="utf-8")
+        rows = json.loads(self._convert(path, "--columns", "user.age,city",
+                                        "--nested"))
+        self.assertEqual(rows, [{"user": {"age": 36}, "city": "Paris"}])
+
+    def test_columns_to_csv(self):
+        path = self.dir / "data.json"
+        path.write_text('[{"a": 1, "b": 2, "c": 3}, {"a": 4, "b": 5}]\n',
+                        encoding="utf-8")
+        out = self._convert(path, "--to-csv", "--columns", "c,a")
+        self.assertEqual(out.splitlines(), ["c,a", "3,1", ",4"])
+
+    def test_columns_unknown_in_to_csv(self):
+        path = self.dir / "data.json"
+        path.write_text('[{"a": 1}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(path), "--to-csv", "--columns", "zz")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown column(s): zz", err)
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_columns_xlsx(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["name", "age", "city"])
+        ws.append(["Ada", 36, "Paris"])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        rows = json.loads(self._convert(path, "--columns", "city,name"))
+        self.assertEqual(rows, [{"city": "Paris", "name": "Ada"}])
+
+
+class TestStrictConstantsToCsv(unittest.TestCase):
+    """--to-csv used to accept JSON with NaN/Infinity and write bare
+    nan/inf out (v1.5.0 fix) — the opposite of the CSV -> JSON rule,
+    which keeps "nan"/"inf" cells as strings."""
+
+    def test_to_csv_rejects_nan(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "data.json"
+            path.write_text('[{"a": NaN}]\n', encoding="utf-8")
+            code, out, err = run_cli(str(path), "--to-csv")
+            self.assertEqual(code, 1)
+            self.assertIn("invalid JSON", err)
+            self.assertEqual(out, "")
+
+    def test_to_csv_rejects_infinity(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "data.json"
+            path.write_text('[{"a": Infinity}]\n', encoding="utf-8")
+            code, _, err = run_cli(str(path), "--to-csv")
+            self.assertEqual(code, 1)
+            self.assertIn("invalid JSON", err)
+
+    def test_to_csv_valid_numbers_still_work(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "data.json"
+            path.write_text('[{"a": 1e3, "b": "NaN"}]\n', encoding="utf-8")
+            code, out, err = run_cli(str(path), "--to-csv")
+            self.assertEqual(code, 0, msg=err)
+            self.assertEqual(out.splitlines(), ["a,b", "1000.0,NaN"])
+
+
 if __name__ == "__main__":
     unittest.main()

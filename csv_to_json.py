@@ -5,6 +5,7 @@ Usage:
     python csv_to_json.py input.csv [--out output.json] [--indent N]
                             [--delimiter C] [--no-infer]
                             [--limit N] [--offset N] [--nested]
+                            [--columns A,B]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
     python csv_to_json.py input.json --to-csv [--out output.csv]
@@ -23,6 +24,12 @@ has no date type). Reading .xlsx needs the optional openpyxl package.
 --limit N converts at most N data rows; --offset N skips the first N
 data rows. Both are optional and combine (skip N, then take at most M).
 The header row is never counted. Negative values are rejected.
+
+--columns A,B outputs only those columns, in that order (CSV -> JSON,
+.xlsx, and JSON -> CSV). Names must match the header (or the JSON keys
+for --to-csv); an unknown name is an error naming the available
+columns. With --nested, names refer to the flat header before nesting.
+Column names containing a comma cannot be selected this way.
 
 Blank data rows — a completely empty line, a line holding only the
 delimiter (",,") or only whitespace — are skipped, not converted into
@@ -59,7 +66,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -139,10 +146,50 @@ def detect_delimiter(handle) -> str:
     return best or ","
 
 
-def read_csv(path: Path, delimiter: str | None, infer: bool) -> list[dict]:
+def _reject_constant(name):
+    """Reject NaN/Infinity/-Infinity as invalid JSON.
+
+    ``json.loads`` accepts these by default, but they are not valid
+    JSON. The CSV -> JSON direction already treats "nan"/"inf" cells
+    as plain strings for exactly this reason; accepting them in a
+    --to-csv input file and writing them out as bare nan/inf would
+    contradict that. Raising JSONDecodeError here makes read_json
+    report them like any other invalid input.
+    """
+    raise json.JSONDecodeError(
+        f"invalid constant {name!r}: not valid JSON", name, 0)
+
+
+def _validate_columns(columns: list[str], available: list[str]) -> None:
+    """Reject a --columns name that is not a real column.
+
+    Raises ConversionError naming the unknown column(s) and the
+    available columns, so a typo is diagnosable at a glance.
+    """
+    unknown = [c for c in columns if c not in available]
+    if unknown:
+        raise ConversionError(
+            "--columns names unknown column(s): " + ", ".join(unknown)
+            + "; available columns: " + ", ".join(available)
+        )
+
+
+def select_columns(rows: list[dict], columns: list[str]) -> list[dict]:
+    """Keep only *columns*, in that order, from every row.
+
+    A row missing a column gets null for it (JSON -> CSV rows can have
+    ragged keys; CSV/.xlsx rows always carry every header column).
+    """
+    return [{c: row.get(c) for c in columns} for row in rows]
+
+
+def read_csv(path: Path, delimiter: str | None, infer: bool,
+             columns: list[str] | None = None) -> list[dict]:
     """Read a CSV file into a list of dicts. Raises ConversionError.
 
     delimiter=None means auto-detect from the file's first lines.
+    columns (from --columns) is validated against the header here, so
+    an unknown name fails before any row is converted.
     """
     try:
         handle = path.open("r", encoding="utf-8-sig", newline="")
@@ -175,6 +222,8 @@ def read_csv(path: Path, delimiter: str | None, infer: bool) -> list[dict]:
                     "header row contains duplicate column name(s): "
                     + ", ".join(dupes)
                 )
+            if columns is not None:
+                _validate_columns(columns, reader.fieldnames)
             rows: list[dict] = []
             for line_no, row in enumerate(reader, start=2):
                 if None in row:
@@ -244,7 +293,8 @@ def _xlsx_header_cell(value, column: int) -> str:
     return value if isinstance(value, str) else str(value)
 
 
-def read_xlsx(path: Path, sheet: str | None, infer: bool) -> list[dict]:
+def read_xlsx(path: Path, sheet: str | None, infer: bool,
+              columns: list[str] | None = None) -> list[dict]:
     """Read an .xlsx workbook into a list of dicts. Raises ConversionError.
 
     The active sheet is read, or *sheet* when named. Same row model as
@@ -253,7 +303,8 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool) -> list[dict]:
     duplicate/empty header names are an error. Cell values keep their
     native types (numbers, booleans, strings); dates/times become
     ISO-8601 strings, since JSON has no date type. Requires the
-    optional openpyxl package.
+    optional openpyxl package. columns (from --columns) is validated
+    against the header here, like read_csv.
     """
     try:
         import openpyxl
@@ -294,6 +345,8 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool) -> list[dict]:
             "header row contains duplicate column name(s): "
             + ", ".join(dupes)
         )
+    if columns is not None:
+        _validate_columns(columns, fieldnames)
     rows: list[dict] = []
     for line_no, values in enumerate(rows_iter, start=2):
         values = list(values)
@@ -393,7 +446,7 @@ def read_json(path: Path) -> list[dict]:
     except OSError as exc:
         raise ConversionError(f"cannot read input file: {exc.strerror or exc}") from exc
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=_reject_constant)
     except json.JSONDecodeError as exc:
         raise ConversionError(f"invalid JSON: {exc}") from exc
     if not isinstance(data, list):
@@ -494,6 +547,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "not valid with --to-csv",
     )
     parser.add_argument(
+        "--columns", metavar="A,B", default=None,
+        help="output only these columns, in this order "
+             "(comma-separated names; must match the header, or the JSON "
+             "keys for --to-csv; with --nested, names refer to the flat "
+             "header before nesting)",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -515,6 +575,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--offset must be 0 or greater")
     if args.nested and args.to_csv:
         parser.error("--nested only applies to CSV -> JSON, not --to-csv")
+    if args.columns is not None:
+        columns = [c.strip() for c in args.columns.split(",")]
+        if any(c == "" for c in columns):
+            parser.error("--columns must not contain empty names "
+                         "(got empty item in "
+                         f"{args.columns!r}; separate names with commas)")
+        # A repeated name cannot produce a repeated key; keep the first.
+        args.columns = list(dict.fromkeys(columns))
     is_xlsx = args.input.lower().endswith(".xlsx")
     if is_xlsx and args.to_csv:
         parser.error("--to-csv needs a JSON file; .xlsx input is "
@@ -538,13 +606,29 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.to_csv:
             rows = read_json(in_path)
+            if args.columns is not None:
+                available: list[str] = []
+                for row in rows:
+                    for key in row:
+                        if key not in available:
+                            available.append(key)
+                _validate_columns(args.columns, available)
+                rows = select_columns(rows, args.columns)
             rows = apply_window(rows, args.offset, args.limit)
             write_csv(rows, out_path, args.delimiter or ",")
         else:
             if in_path.suffix.lower() == ".xlsx":
-                rows = read_xlsx(in_path, args.sheet, infer=not args.no_infer)
+                rows = read_xlsx(in_path, args.sheet,
+                                 infer=not args.no_infer,
+                                 columns=args.columns)
             else:
-                rows = read_csv(in_path, args.delimiter, infer=not args.no_infer)
+                rows = read_csv(in_path, args.delimiter,
+                                infer=not args.no_infer,
+                                columns=args.columns)
+            if args.columns is not None:
+                # Selection applies to the flat rows, before --nested
+                # turns dot-notation headers into objects.
+                rows = select_columns(rows, args.columns)
             if args.nested:
                 rows = nest_rows(rows)
             rows = apply_window(rows, args.offset, args.limit)
