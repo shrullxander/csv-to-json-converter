@@ -68,6 +68,26 @@ error that lists the available columns. With `--nested`, names refer to
 the flat header before nesting. Column names containing a comma cannot
 be selected this way.
 
+Filter rows before converting — keep only the rows you need:
+
+```bash
+python csv_to_json.py data.csv --filter city=Paris
+python csv_to_json.py data.csv --filter city=Paris --filter active=true
+python csv_to_json.py data.json --to-csv --filter status=shipped
+```
+
+`--filter COL=VALUE` is repeatable; a row must match **all** filters.
+Matching is exact and case-sensitive, compared as text: `age=36`
+matches the inferred number `36` and the string `"36"` alike,
+`active=true` matches a boolean, and `note=` matches an empty/null
+cell. It works for CSV, `.xlsx`, and `--to-csv`, runs before
+`--columns` (so you can filter on a column you do not output) and
+before `--limit` / `--offset` (so the window counts matching rows
+only), and with `--nested` names refer to the flat header before
+nesting. An unknown column name is an error listing the available
+columns, like `--columns`. A filter value containing `=` is fine —
+only the first `=` splits the name from the value.
+
 ### Nested JSON output (`--nested`)
 
 Dot-notation headers become nested objects — handy for config-like CSVs:
@@ -188,6 +208,7 @@ diff data.csv back.csv   # identical for plain values
 | `--offset N` | Skip the first N data rows (default: `0`). Combines with `--limit`. Must be 0 or greater. |
 | `--nested` | CSV → JSON: turn dot-notation headers into nested objects. Not valid with `--to-csv`. |
 | `--columns A,B` | Output only these columns, in this order (names must match the header, or the JSON keys for `--to-csv`; with `--nested`, names refer to the flat header). |
+| `--filter COL=VALUE` | Keep only rows where column `COL` equals `VALUE` (exact, case-sensitive); repeatable, rows must match all filters. Works for CSV, `.xlsx`, and `--to-csv`; runs before `--columns` and `--limit`/`--offset`. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 
@@ -227,6 +248,9 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
   only the delimiter (`,,`), or a whitespace-only line produces no row in
   the output. A row is blank only when *every* field is empty, so a row
   like `0,0` or `"",x` is kept.
+- **`--limit 0` with `--to-csv` no longer emits a stray blank line.**
+  With `--columns` it now writes the header only; without `--columns`
+  (no columns can be inferred from zero rows) it writes nothing.
 - **Whole file in memory.** The entire input is loaded at once, so very large
   files (gigabytes) will use a lot of RAM. There is no streaming mode.
 - **No schema validation.** The tool converts structure, it does not check

@@ -5,11 +5,13 @@ Usage:
     python csv_to_json.py input.csv [--out output.json] [--indent N]
                             [--delimiter C] [--no-infer]
                             [--limit N] [--offset N] [--nested]
-                            [--columns A,B]
+                            [--columns A,B] [--filter COL=VALUE ...]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
+                            [--filter COL=VALUE ...]
     python csv_to_json.py input.json --to-csv [--out output.csv]
                             [--delimiter C] [--limit N] [--offset N]
+                            [--filter COL=VALUE ...]
 
 CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
 the file when --delimiter is omitted; --delimiter overrides the guess.
@@ -24,6 +26,18 @@ has no date type). Reading .xlsx needs the optional openpyxl package.
 --limit N converts at most N data rows; --offset N skips the first N
 data rows. Both are optional and combine (skip N, then take at most M).
 The header row is never counted. Negative values are rejected.
+
+--filter COL=VALUE keeps only rows whose column COL equals VALUE
+(exact, case-sensitive); repeatable, and a row must match every
+filter. It applies to CSV, .xlsx, and --to-csv input, and it runs
+before --columns (so you can filter on a column you do not output)
+and before --limit/--offset (so the window counts matching rows
+only). With --nested, names refer to the flat header before nesting.
+A value is compared as text: null/empty is "", booleans are
+"true"/"false", numbers use their plain spelling (36, 9.5), so
+--filter age=36 matches the inferred int 36 and the string "36"
+alike; --filter note= matches an empty/null cell. An unknown column
+name is an error naming the available columns, like --columns.
 
 --columns A,B outputs only those columns, in that order (CSV -> JSON,
 .xlsx, and JSON -> CSV). Names must match the header (or the JSON keys
@@ -66,7 +80,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -183,13 +197,62 @@ def select_columns(rows: list[dict], columns: list[str]) -> list[dict]:
     return [{c: row.get(c) for c in columns} for row in rows]
 
 
+def _validate_filters(filters: list[tuple[str, str]],
+                      available: list[str]) -> None:
+    """Reject a --filter name that is not a real column.
+
+    Raises ConversionError naming the unknown column(s) and the
+    available columns, like _validate_columns for --columns.
+    """
+    unknown = [c for c, _ in filters if c not in available]
+    if unknown:
+        raise ConversionError(
+            "--filter names unknown column(s): " + ", ".join(unknown)
+            + "; available columns: " + ", ".join(available)
+        )
+
+
+def _filter_text(value) -> str:
+    """Render one cell value as text for --filter comparison.
+
+    Mirrors how values appear in the output: null/empty is "",
+    booleans are "true"/"false", numbers use str() (36, 9.5),
+    nested values become a compact JSON string, strings are
+    unchanged. So --filter age=36 matches both the inferred int 36
+    and the string "36" (--no-infer), and --filter note= matches an
+    empty/null cell.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def filter_rows(rows: list[dict],
+               filters: list[tuple[str, str]]) -> list[dict]:
+    """Keep only rows matching every --filter (COL=VALUE, AND).
+
+    Comparison is exact and case-sensitive, against the cell rendered
+    as text (see _filter_text). A row missing the column counts as
+    empty ("") for that filter.
+    """
+    return [row for row in rows
+            if all(_filter_text(row.get(col)) == value
+                   for col, value in filters)]
+
+
 def read_csv(path: Path, delimiter: str | None, infer: bool,
-             columns: list[str] | None = None) -> list[dict]:
+             columns: list[str] | None = None,
+             filters: list[tuple[str, str]] | None = None) -> list[dict]:
     """Read a CSV file into a list of dicts. Raises ConversionError.
 
     delimiter=None means auto-detect from the file's first lines.
     columns (from --columns) is validated against the header here, so
-    an unknown name fails before any row is converted.
+    an unknown name fails before any row is converted; filters (from
+    --filter) is validated the same way.
     """
     try:
         handle = path.open("r", encoding="utf-8-sig", newline="")
@@ -224,6 +287,8 @@ def read_csv(path: Path, delimiter: str | None, infer: bool,
                 )
             if columns is not None:
                 _validate_columns(columns, reader.fieldnames)
+            if filters is not None:
+                _validate_filters(filters, reader.fieldnames)
             rows: list[dict] = []
             for line_no, row in enumerate(reader, start=2):
                 if None in row:
@@ -294,7 +359,8 @@ def _xlsx_header_cell(value, column: int) -> str:
 
 
 def read_xlsx(path: Path, sheet: str | None, infer: bool,
-              columns: list[str] | None = None) -> list[dict]:
+              columns: list[str] | None = None,
+              filters: list[tuple[str, str]] | None = None) -> list[dict]:
     """Read an .xlsx workbook into a list of dicts. Raises ConversionError.
 
     The active sheet is read, or *sheet* when named. Same row model as
@@ -304,7 +370,8 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
     native types (numbers, booleans, strings); dates/times become
     ISO-8601 strings, since JSON has no date type. Requires the
     optional openpyxl package. columns (from --columns) is validated
-    against the header here, like read_csv.
+    against the header here, like read_csv; filters (from --filter)
+    is validated the same way.
     """
     try:
         import openpyxl
@@ -347,6 +414,8 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
         )
     if columns is not None:
         _validate_columns(columns, fieldnames)
+    if filters is not None:
+        _validate_filters(filters, fieldnames)
     rows: list[dict] = []
     for line_no, values in enumerate(rows_iter, start=2):
         values = list(values)
@@ -475,12 +544,28 @@ def _csv_cell(value) -> str:
     return str(value)
 
 
-def write_csv(rows: list[dict], out: Path | None, delimiter: str) -> None:
-    fieldnames: list[str] = []
-    for row in rows:
-        for key in row:
-            if key not in fieldnames:
-                fieldnames.append(key)
+def write_csv(rows: list[dict], out: Path | None, delimiter: str,
+              fieldnames: list[str] | None = None) -> None:
+    """Write rows as CSV. fieldnames (from --columns) is the column
+    order when the caller knows it; otherwise it follows first
+    appearance of each key across the rows.
+
+    With no rows and no known columns (--to-csv --limit 0 and no
+    --columns) there is nothing to write — not even a blank line,
+    which is what the old code emitted (a lone "\\r\\n" from a
+    header-less DictWriter). With known columns the header is still
+    written, so --to-csv --columns a,b --limit 0 yields "a,b".
+    """
+    if fieldnames is None:
+        fieldnames = []
+        for row in rows:
+            for key in row:
+                if key not in fieldnames:
+                    fieldnames.append(key)
+    if not fieldnames:
+        if out is not None:
+            _write_text(out, "")
+        return
     if out is None:
         _dump_csv(rows, fieldnames, delimiter, sys.stdout)
     else:
@@ -554,6 +639,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "header before nesting)",
     )
     parser.add_argument(
+        "--filter", action="append", default=None, metavar="COL=VALUE",
+        help="keep only rows where column COL equals VALUE (exact, "
+             "case-sensitive); repeatable, rows must match all filters; "
+             "applies to CSV, .xlsx, and --to-csv; runs before "
+             "--columns and --limit/--offset; with --nested, names refer "
+             "to the flat header before nesting",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -583,6 +676,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                          f"{args.columns!r}; separate names with commas)")
         # A repeated name cannot produce a repeated key; keep the first.
         args.columns = list(dict.fromkeys(columns))
+    if args.filter is not None:
+        filters: list[tuple[str, str]] = []
+        for spec in args.filter:
+            if "=" not in spec:
+                parser.error("--filter needs COL=VALUE "
+                             f"(got {spec!r})")
+            col, value = spec.split("=", 1)
+            if col == "":
+                parser.error("--filter needs a column name before '=' "
+                             f"(got {spec!r})")
+            filters.append((col, value))
+        args.filters = filters
+    else:
+        args.filters = None
     is_xlsx = args.input.lower().endswith(".xlsx")
     if is_xlsx and args.to_csv:
         parser.error("--to-csv needs a JSON file; .xlsx input is "
@@ -606,25 +713,35 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.to_csv:
             rows = read_json(in_path)
+            available: list[str] = []
+            for row in rows:
+                for key in row:
+                    if key not in available:
+                        available.append(key)
+            if args.filters is not None:
+                _validate_filters(args.filters, available)
+                rows = filter_rows(rows, args.filters)
             if args.columns is not None:
-                available: list[str] = []
-                for row in rows:
-                    for key in row:
-                        if key not in available:
-                            available.append(key)
                 _validate_columns(args.columns, available)
                 rows = select_columns(rows, args.columns)
             rows = apply_window(rows, args.offset, args.limit)
-            write_csv(rows, out_path, args.delimiter or ",")
+            write_csv(rows, out_path, args.delimiter or ",",
+                      fieldnames=args.columns)
         else:
             if in_path.suffix.lower() == ".xlsx":
                 rows = read_xlsx(in_path, args.sheet,
                                  infer=not args.no_infer,
-                                 columns=args.columns)
+                                 columns=args.columns,
+                                 filters=args.filters)
             else:
                 rows = read_csv(in_path, args.delimiter,
                                 infer=not args.no_infer,
-                                columns=args.columns)
+                                columns=args.columns,
+                                filters=args.filters)
+            if args.filters is not None:
+                # Filtering applies to the flat rows, before --columns
+                # drops columns and before --nested nests them.
+                rows = filter_rows(rows, args.filters)
             if args.columns is not None:
                 # Selection applies to the flat rows, before --nested
                 # turns dot-notation headers into objects.

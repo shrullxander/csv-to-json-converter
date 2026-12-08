@@ -514,5 +514,173 @@ class TestStrictConstantsToCsv(unittest.TestCase):
             self.assertEqual(out.splitlines(), ["a,b", "1000.0,NaN"])
 
 
+class FilterTests(unittest.TestCase):
+    """--filter COL=VALUE (v1.6.0): keep only matching rows (AND)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text(
+            "name,age,active,city,note\n"
+            "Ada,36,true,Paris,hi\n"
+            "Grace,28,false,Paris,\n"
+            "Alan,41,true,Lyon,hi\n"
+            "Marie,33,false,Paris,bye\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return out
+
+    def test_single_filter_csv(self):
+        rows = json.loads(self._convert(self.csv, "--filter", "city=Paris"))
+        self.assertEqual([r["name"] for r in rows],
+                         ["Ada", "Grace", "Marie"])
+
+    def test_filter_matches_inferred_number(self):
+        rows = json.loads(self._convert(self.csv, "--filter", "age=36"))
+        self.assertEqual(rows, [{"name": "Ada", "age": 36, "active": True,
+                                 "city": "Paris", "note": "hi"}])
+
+    def test_filter_matches_boolean(self):
+        rows = json.loads(self._convert(self.csv, "--filter", "active=true"))
+        self.assertEqual([r["name"] for r in rows], ["Ada", "Alan"])
+
+    def test_multiple_filters_are_and(self):
+        rows = json.loads(self._convert(
+            self.csv, "--filter", "city=Paris", "--filter", "active=false"))
+        self.assertEqual([r["name"] for r in rows], ["Grace", "Marie"])
+
+    def test_no_match_is_empty_array(self):
+        self.assertEqual(
+            json.loads(self._convert(self.csv, "--filter", "city=Rome")), [])
+
+    def test_filter_is_case_sensitive(self):
+        self.assertEqual(
+            json.loads(self._convert(self.csv, "--filter", "city=paris")), [])
+
+    def test_empty_value_matches_empty_cell(self):
+        rows = json.loads(self._convert(self.csv, "--filter", "note="))
+        self.assertEqual([r["name"] for r in rows], ["Grace"])
+
+    def test_filter_on_column_dropped_by_columns(self):
+        # Filtering runs before --columns, so a filtered-out column
+        # can still be the filter column.
+        rows = json.loads(self._convert(
+            self.csv, "--filter", "city=Lyon", "--columns", "name"))
+        self.assertEqual(rows, [{"name": "Alan"}])
+
+    def test_filter_with_nested_uses_flat_header(self):
+        path = self.dir / "nested.csv"
+        path.write_text("user.name,user.age\nAda,36\nGrace,28\n",
+                        encoding="utf-8")
+        rows = json.loads(self._convert(path, "--filter", "user.age=28",
+                                        "--nested"))
+        self.assertEqual(rows, [{"user": {"name": "Grace", "age": 28}}])
+
+    def test_window_counts_matching_rows_only(self):
+        rows = json.loads(self._convert(
+            self.csv, "--filter", "city=Paris", "--offset", "1",
+            "--limit", "1"))
+        self.assertEqual([r["name"] for r in rows], ["Grace"])
+
+    def test_filter_no_infer_matches_string(self):
+        rows = json.loads(self._convert(
+            self.csv, "--filter", "age=36", "--no-infer"))
+        self.assertEqual([r["name"] for r in rows], ["Ada"])
+
+    def test_unknown_filter_column_rejected(self):
+        code, _, err = run_cli(str(self.csv), "--filter", "zz=1")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown column(s): zz", err)
+        self.assertIn("available columns: name, age, active, city, note",
+                      err)
+
+    def test_malformed_filter_rejected(self):
+        for spec in ("city", "=Paris"):
+            code, _, err = run_cli(str(self.csv), "--filter", spec)
+            self.assertEqual(code, 2)
+            self.assertIn("--filter", err)
+
+    def test_filter_to_csv(self):
+        jf = self.dir / "data.json"
+        jf.write_text(
+            '[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}, '
+            '{"a": 1, "b": "y"}]\n', encoding="utf-8")
+        out = self._convert(jf, "--to-csv", "--filter", "a=1",
+                            "--filter", "b=y")
+        self.assertEqual(out.splitlines(), ["a,b", "1,y"])
+
+    def test_filter_to_csv_unknown_column(self):
+        jf = self.dir / "data.json"
+        jf.write_text('[{"a": 1}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(jf), "--to-csv", "--filter", "zz=1")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown column(s): zz", err)
+
+    def test_filter_unit(self):
+        rows = [{"a": 36, "b": True, "c": None, "d": "x"},
+                {"a": "36", "b": False, "c": "", "d": "y"}]
+        self.assertEqual(csv_to_json.filter_rows(rows, [("a", "36")]), rows)
+        self.assertEqual(csv_to_json.filter_rows(rows, [("b", "true")]),
+                         [rows[0]])
+        self.assertEqual(csv_to_json.filter_rows(rows, [("c", "")]), rows)
+        self.assertEqual(csv_to_json.filter_rows(
+            rows, [("a", "36"), ("d", "y")]), [rows[1]])
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_filter_xlsx_native_types(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["name", "age", "active"])
+        ws.append(["Ada", 36, True])
+        ws.append(["Grace", 28, False])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        rows = json.loads(self._convert(path, "--filter", "age=36"))
+        self.assertEqual(rows, [{"name": "Ada", "age": 36, "active": True}])
+
+
+class EmptyCsvTests(unittest.TestCase):
+    """--to-csv with an empty window (v1.6.0 fix): --limit 0 used to
+    emit a stray blank line instead of a header-only (or empty) CSV."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.json = self.dir / "data.json"
+        self.json.write_text('[{"a": 1, "b": 2}, {"a": 3, "b": 4}]\n',
+                             encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_limit_zero_with_columns_writes_header_only(self):
+        code, out, err = run_cli(str(self.json), "--to-csv",
+                                 "--columns", "b,a", "--limit", "0")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["b,a"])
+
+    def test_limit_zero_without_columns_writes_nothing(self):
+        code, out, err = run_cli(str(self.json), "--to-csv", "--limit", "0")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out, "")
+
+    def test_limit_zero_to_file_with_columns(self):
+        out_path = self.dir / "out.csv"
+        code, _, err = run_cli(str(self.json), "--to-csv",
+                               "--columns", "a", "--limit", "0",
+                               "--out", str(out_path))
+        self.assertEqual(code, 0, msg=err)
+        # newline="" keeps the csv module's \r\n terminator intact.
+        with out_path.open(encoding="utf-8", newline="") as handle:
+            self.assertEqual(handle.read(), "a\r\n")
+
+
 if __name__ == "__main__":
     unittest.main()
