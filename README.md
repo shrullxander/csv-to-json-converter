@@ -22,6 +22,7 @@ python csv_to_json.py data.csv
 python csv_to_json.py data.csv --out data.json
 python csv_to_json.py data.csv --out data.json --indent 4
 python csv_to_json.py data.tsv --out data.json
+python csv_to_json.py data.csv --rename name=full_name,age=years
 ```
 
 ### Excel `.xlsx` input
@@ -209,6 +210,7 @@ diff data.csv back.csv   # identical for plain values
 | `--nested` | CSV → JSON: turn dot-notation headers into nested objects. Not valid with `--to-csv`. |
 | `--columns A,B` | Output only these columns, in this order (names must match the header, or the JSON keys for `--to-csv`; with `--nested`, names refer to the flat header). |
 | `--filter COL=VALUE` | Keep only rows where column `COL` equals `VALUE` (exact, case-sensitive); repeatable, rows must match all filters. Works for CSV, `.xlsx`, and `--to-csv`; runs before `--columns` and `--limit`/`--offset`. |
+| `--rename OLD=NEW,...` | Rename columns in the output (`--rename name=full_name,age=years`). Applies after `--filter`/`--columns` (which use the original names) and before `--nested`; in `--to-csv` mode the new names become the CSV header. Renaming to an existing name, or two columns to the same name, is an error. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 

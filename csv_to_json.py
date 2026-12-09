@@ -6,6 +6,7 @@ Usage:
                             [--delimiter C] [--no-infer]
                             [--limit N] [--offset N] [--nested]
                             [--columns A,B] [--filter COL=VALUE ...]
+                            [--rename OLD=NEW,...]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...]
@@ -45,6 +46,15 @@ for --to-csv); an unknown name is an error naming the available
 columns. With --nested, names refer to the flat header before nesting.
 Column names containing a comma cannot be selected this way.
 
+--rename OLD=NEW,... renames columns in the output (repeatable names
+are comma-separated; a NEW name may itself contain "="). It applies
+after --filter and --columns — so filters and column selection still
+use the original names — and before --nested, so a renamed key is
+nested like any other header. Renaming to a name that already exists
+in the output (or renaming two columns to the same name) is an error,
+as is renaming a column that is not in the output. In JSON -> CSV mode
+the renamed names become the CSV header row.
+
 Blank data rows — a completely empty line, a line holding only the
 delimiter (",,") or only whitespace — are skipped, not converted into
 an all-null object.
@@ -80,7 +90,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -197,6 +207,45 @@ def select_columns(rows: list[dict], columns: list[str]) -> list[dict]:
     return [{c: row.get(c) for c in columns} for row in rows]
 
 
+def validate_rename(mapping: list[tuple[str, str]],
+                    available: list[str]) -> None:
+    """Reject a --rename mapping that cannot be applied to *available*.
+
+    Raises ConversionError naming the unknown old name(s) and the
+    available columns, like _validate_columns — and naming a collision
+    when two columns would end up with the same name (two olds renamed
+    to one new, or a new name that an unrenamed column already has).
+    A rename chain (``a=b,b=c``) is fine: the output names are still
+    unique, so only the final names are compared.
+    """
+    rename = dict(mapping)
+    unknown = [old for old, _ in mapping if old not in available]
+    if unknown:
+        raise ConversionError(
+            "--rename names unknown column(s): " + ", ".join(unknown)
+            + "; available columns: " + ", ".join(available)
+        )
+    renamed = [rename.get(c, c) for c in available]
+    dupes = sorted({name for name in renamed if renamed.count(name) > 1})
+    if dupes:
+        raise ConversionError(
+            "--rename would create duplicate column name(s): "
+            + ", ".join(dupes)
+        )
+
+
+def rename_rows(rows: list[dict],
+                mapping: list[tuple[str, str]]) -> list[dict]:
+    """Rename row keys per *mapping* (``--rename OLD=NEW,...``).
+
+    Keys not in the mapping keep their name and their position; a
+    renamed key stays where it was, so column order is unchanged.
+    Callers validate the mapping first with validate_rename().
+    """
+    rename = dict(mapping)
+    return [{rename.get(k, k): v for k, v in row.items()} for row in rows]
+
+
 def _validate_filters(filters: list[tuple[str, str]],
                       available: list[str]) -> None:
     """Reject a --filter name that is not a real column.
@@ -261,7 +310,15 @@ def read_csv(path: Path, delimiter: str | None, infer: bool,
 
     with handle:
         if delimiter is None:
-            delimiter = detect_delimiter(handle)
+            try:
+                delimiter = detect_delimiter(handle)
+            except UnicodeDecodeError as exc:
+                # A file that is not valid UTF-8 used to crash with an
+                # uncaught traceback from inside the sniffer; report it
+                # like any other unreadable input.
+                raise ConversionError(
+                    f"input file is not valid UTF-8 text: {exc}"
+                ) from exc
         try:
             reader = csv.DictReader(handle, delimiter=delimiter, strict=True)
             if reader.fieldnames is None:
@@ -319,6 +376,13 @@ def read_csv(path: Path, delimiter: str | None, infer: bool,
                     rows.append({k: infer_value(v) for k, v in clean.items()})
                 else:
                     rows.append(clean)
+        except UnicodeDecodeError as exc:
+            # Decoding happens lazily while iterating the reader, so a
+            # bad byte mid-file surfaces here, not at open() time; same
+            # clean error as a bad byte in the sniffed sample above.
+            raise ConversionError(
+                f"input file is not valid UTF-8 text: {exc}"
+            ) from exc
         except csv.Error as exc:
             raise ConversionError(f"malformed CSV: {exc}") from exc
     return rows
@@ -512,6 +576,14 @@ def read_json(path: Path) -> list[dict]:
     """Read a JSON array of objects. Raises ConversionError."""
     try:
         raw = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        # read_text() decodes eagerly, and UnicodeDecodeError is a
+        # ValueError, not an OSError — without this clause a
+        # non-UTF-8 JSON file crashed with an uncaught traceback
+        # instead of the clean error every other bad input gets.
+        raise ConversionError(
+            f"input file is not valid UTF-8 text: {exc}"
+        ) from exc
     except OSError as exc:
         raise ConversionError(f"cannot read input file: {exc.strerror or exc}") from exc
     try:
@@ -647,6 +719,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "to the flat header before nesting",
     )
     parser.add_argument(
+        "--rename", metavar="OLD=NEW,...", default=None,
+        help="rename columns in the output: OLD=NEW pairs, comma-"
+             "separated (e.g. --rename name=full_name,age=years); "
+             "applies after --filter/--columns (which use the original "
+             "names) and before --nested; renaming to an existing "
+             "name, or to the same name twice, is an error",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -690,6 +770,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.filters = filters
     else:
         args.filters = None
+    if args.rename is not None:
+        mapping: list[tuple[str, str]] = []
+        for spec in args.rename.split(","):
+            if "=" not in spec:
+                parser.error("--rename needs OLD=NEW "
+                             f"(got {spec!r})")
+            old, new = spec.split("=", 1)
+            old, new = old.strip(), new.strip()
+            if old == "" or new == "":
+                parser.error("--rename needs non-empty OLD and NEW names "
+                             f"(got {spec!r})")
+            mapping.append((old, new))
+        # One old name renamed twice is ambiguous; keep the first.
+        if len({old for old, _ in mapping}) != len(mapping):
+            dupes = sorted({old for old, _ in mapping
+                            if [o for o, _ in mapping].count(old) > 1})
+            parser.error("--rename names column(s) twice: "
+                         + ", ".join(dupes))
+        args.rename = mapping
+    else:
+        args.rename = None
     is_xlsx = args.input.lower().endswith(".xlsx")
     if is_xlsx and args.to_csv:
         parser.error("--to-csv needs a JSON file; .xlsx input is "
@@ -724,9 +825,22 @@ def main(argv: list[str] | None = None) -> int:
             if args.columns is not None:
                 _validate_columns(args.columns, available)
                 rows = select_columns(rows, args.columns)
+            fieldnames = args.columns
+            if args.rename is not None:
+                # Validation uses the columns actually being output
+                # (--columns when given, else every key seen), so a
+                # rename of a dropped column is an error, not a silent
+                # no-op — same rule as --columns/--filter.
+                validate_rename(args.rename,
+                                args.columns if args.columns is not None
+                                else available)
+                rows = rename_rows(rows, args.rename)
+                if fieldnames is not None:
+                    rename = dict(args.rename)
+                    fieldnames = [rename.get(c, c) for c in fieldnames]
             rows = apply_window(rows, args.offset, args.limit)
             write_csv(rows, out_path, args.delimiter or ",",
-                      fieldnames=args.columns)
+                      fieldnames=fieldnames)
         else:
             if in_path.suffix.lower() == ".xlsx":
                 rows = read_xlsx(in_path, args.sheet,
@@ -746,6 +860,17 @@ def main(argv: list[str] | None = None) -> int:
                 # Selection applies to the flat rows, before --nested
                 # turns dot-notation headers into objects.
                 rows = select_columns(rows, args.columns)
+            if args.rename is not None:
+                # Renaming applies to the flat rows, after --filter and
+                # --columns (which use the original names) and before
+                # --nested (so a renamed key nests like any header).
+                # With no rows left and no --columns there is nothing
+                # to validate against, so the rename is a no-op.
+                if rows:
+                    validate_rename(args.rename, list(rows[0].keys()))
+                elif args.columns is not None:
+                    validate_rename(args.rename, args.columns)
+                rows = rename_rows(rows, args.rename)
             if args.nested:
                 rows = nest_rows(rows)
             rows = apply_window(rows, args.offset, args.limit)

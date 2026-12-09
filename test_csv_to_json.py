@@ -682,5 +682,165 @@ class EmptyCsvTests(unittest.TestCase):
             self.assertEqual(handle.read(), "a\r\n")
 
 
+class RenameTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text(SAMPLE, encoding="utf-8")
+        self.json = self.dir / "data.json"
+        self.json.write_text(
+            '[{"a": 1, "b": 2}, {"a": 3, "b": 4}]\n', encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, *extra):
+        code, out, err = run_cli(str(self.csv), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def test_rename_single_column(self):
+        rows = self._convert("--rename", "name=full_name")
+        self.assertEqual(list(rows[0].keys()),
+                         ["full_name", "age", "active"])
+        self.assertEqual(rows[0]["full_name"], "Ada")
+
+    def test_rename_multiple_columns(self):
+        rows = self._convert("--rename", "name=full_name,age=years")
+        self.assertEqual(list(rows[0].keys()),
+                         ["full_name", "years", "active"])
+
+    def test_rename_keeps_values_and_order(self):
+        rows = self._convert("--rename", "active=is_active")
+        self.assertEqual(rows[1], {"name": "Grace", "age": 28,
+                                   "is_active": False})
+
+    def test_rename_after_columns_uses_original_names(self):
+        rows = self._convert("--columns", "name,age",
+                             "--rename", "name=full_name")
+        self.assertEqual(list(rows[0].keys()), ["full_name", "age"])
+
+    def test_rename_after_filter_uses_original_names(self):
+        rows = self._convert("--filter", "name=Ada",
+                             "--rename", "name=full_name")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["full_name"], "Ada")
+
+    def test_rename_before_nested(self):
+        rows = self._convert("--rename", "name=user.name",
+                             "--nested")
+        self.assertEqual(rows[0], {"user": {"name": "Ada"}, "age": 36,
+                                   "active": True})
+
+    def test_rename_chain_is_allowed(self):
+        rows = self._convert("--rename", "name=age,age=name")
+        self.assertEqual(list(rows[0].keys()),
+                         ["age", "name", "active"])
+        self.assertEqual(rows[0]["age"], "Ada")
+        self.assertEqual(rows[0]["name"], 36)
+
+    def test_rename_to_csv_renames_header(self):
+        code, out, err = run_cli(str(self.json), "--to-csv",
+                                 "--rename", "a=alpha,b=beta")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["alpha,beta", "1,2", "3,4"])
+
+    def test_rename_to_csv_with_columns(self):
+        code, out, err = run_cli(str(self.json), "--to-csv",
+                                 "--columns", "b,a",
+                                 "--rename", "b=beta")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["beta,a", "2,1", "4,3"])
+
+    def test_rename_unknown_column_rejected(self):
+        code, out, err = run_cli(str(self.csv),
+                                 "--rename", "nope=new")
+        self.assertEqual(code, 1)
+        self.assertIn("--rename names unknown column(s): nope", err)
+        self.assertIn("available columns: name, age, active", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_rename_to_existing_name_rejected(self):
+        code, out, err = run_cli(str(self.csv),
+                                 "--rename", "name=age")
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate column name(s): age", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_rename_two_columns_to_same_name_rejected(self):
+        code, out, err = run_cli(str(self.csv),
+                                 "--rename", "name=x,age=x")
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate column name(s): x", err)
+
+    def test_rename_of_dropped_column_rejected(self):
+        code, out, err = run_cli(str(self.csv), "--columns", "name",
+                                 "--rename", "age=years")
+        self.assertEqual(code, 1)
+        self.assertIn("--rename names unknown column(s): age", err)
+
+    def test_rename_malformed_specs_rejected(self):
+        for spec in ("name", "name=", "=new", "name=full,name"):
+            code, out, err = run_cli(str(self.csv), "--rename", spec)
+            self.assertEqual(code, 2, msg=(spec, err))
+            self.assertNotIn("Traceback", err)
+
+    def test_rename_unit(self):
+        self.assertEqual(
+            csv_to_json.rename_rows([{"a": 1, "b": 2}], [("a", "x")]),
+            [{"x": 1, "b": 2}])
+        with self.assertRaises(csv_to_json.ConversionError):
+            csv_to_json.validate_rename([("z", "y")], ["a", "b"])
+        with self.assertRaises(csv_to_json.ConversionError):
+            csv_to_json.validate_rename([("a", "b")], ["a", "b"])
+
+
+class NonUtf8Tests(unittest.TestCase):
+    """A file that is not valid UTF-8 is a clean error (exit 1), not
+    an uncaught UnicodeDecodeError traceback."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_csv_auto_detect_non_utf8(self):
+        bad = self.dir / "bad.csv"
+        bad.write_bytes(b"name,age\nAda,\xff\n")
+        code, out, err = run_cli(str(bad))
+        self.assertEqual(code, 1)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_csv_explicit_delimiter_non_utf8(self):
+        bad = self.dir / "bad.csv"
+        bad.write_bytes(b"name;age\nAda;\xff\n")
+        code, out, err = run_cli(str(bad), "--delimiter", ";")
+        self.assertEqual(code, 1)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_csv_bad_byte_after_first_lines(self):
+        # The sniffer only reads the first 8 KiB; a bad byte past the
+        # header must still fail cleanly while iterating the rows.
+        bad = self.dir / "bad.csv"
+        bad.write_bytes(b"a,b\n" + b"1,2\n" * 5000 + b"3,\xff\n")
+        code, out, err = run_cli(str(bad))
+        self.assertEqual(code, 1)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_json_to_csv_non_utf8(self):
+        bad = self.dir / "bad.json"
+        bad.write_bytes(b'[{"a": 1, "b": "\xff"}]')
+        code, out, err = run_cli(str(bad), "--to-csv")
+        self.assertEqual(code, 1)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+
+
 if __name__ == "__main__":
     unittest.main()
