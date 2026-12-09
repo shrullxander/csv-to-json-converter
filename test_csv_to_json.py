@@ -842,5 +842,129 @@ class NonUtf8Tests(unittest.TestCase):
         self.assertNotIn("Traceback", err)
 
 
+class TestSortBy(unittest.TestCase):
+    """--sort-by (v1.8.0): sort rows by a column before output."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text(
+            "name,age,score\nAda,36,9.5\nGrace,28,10\nAlan,41,9.5\n"
+            "Marie,33,\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return out
+
+    def test_sorts_numbers_numerically(self):
+        # 9.5 < 10, and a numeric sort puts 9.5 before 10 (a text
+        # sort would put "10" first).
+        rows = json.loads(self._convert(self.csv, "--sort-by", "score"))
+        self.assertEqual([r["name"] for r in rows],
+                         ["Marie", "Ada", "Alan", "Grace"])
+        rows = json.loads(self._convert(self.csv, "--sort-by", "age"))
+        self.assertEqual([r["name"] for r in rows],
+                         ["Grace", "Marie", "Ada", "Alan"])
+
+    def test_null_sorts_first_and_ties_keep_input_order(self):
+        # Marie's empty score is null and sorts first; Ada and Alan
+        # tie at 9.5 and keep their input order (stable sort).
+        rows = json.loads(self._convert(self.csv, "--sort-by", "score"))
+        self.assertEqual(rows[0]["name"], "Marie")
+        self.assertEqual([r["name"] for r in rows[1:3]], ["Ada", "Alan"])
+
+    def test_sorts_strings_as_text(self):
+        rows = json.loads(self._convert(self.csv, "--sort-by", "name"))
+        self.assertEqual([r["name"] for r in rows],
+                         ["Ada", "Alan", "Grace", "Marie"])
+
+    def test_sort_by_column_dropped_by_columns(self):
+        # Sorting runs before --columns, so a dropped column can
+        # still be the sort column.
+        rows = json.loads(self._convert(
+            self.csv, "--sort-by", "age", "--columns", "name"))
+        self.assertEqual(rows, [{"name": "Grace"}, {"name": "Marie"},
+                                {"name": "Ada"}, {"name": "Alan"}])
+
+    def test_sort_composes_with_filter_and_limit(self):
+        # Filter first, then sort, then the window takes the top rows
+        # of the sorted order.
+        rows = json.loads(self._convert(
+            self.csv, "--filter", "age=36", "--sort-by", "age"))
+        self.assertEqual([r["name"] for r in rows], ["Ada"])
+        rows = json.loads(self._convert(
+            self.csv, "--sort-by", "age", "--limit", "2"))
+        self.assertEqual([r["name"] for r in rows], ["Grace", "Marie"])
+
+    def test_sort_with_nested_uses_flat_header(self):
+        path = self.dir / "nested.csv"
+        path.write_text("user.name,user.age\nAda,36\nGrace,28\n",
+                        encoding="utf-8")
+        rows = json.loads(self._convert(path, "--sort-by", "user.age",
+                                        "--nested"))
+        self.assertEqual(rows, [{"user": {"name": "Grace", "age": 28}},
+                                {"user": {"name": "Ada", "age": 36}}])
+
+    def test_sort_to_csv(self):
+        jf = self.dir / "data.json"
+        jf.write_text(
+            '[{"a": 2, "b": "y"}, {"a": 10, "b": "x"}, {"a": 1}]\n',
+            encoding="utf-8")
+        out = self._convert(jf, "--to-csv", "--sort-by", "a")
+        self.assertEqual(out.splitlines(), ["a,b", "1,", "2,y", "10,x"])
+
+    def test_unknown_sort_column_rejected(self):
+        code, _, err = run_cli(str(self.csv), "--sort-by", "zz")
+        self.assertEqual(code, 1)
+        self.assertIn("--sort-by names unknown column: zz", err)
+        self.assertIn("available columns: name, age, score", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_sort_to_csv_unknown_column(self):
+        jf = self.dir / "data.json"
+        jf.write_text('[{"a": 1}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(jf), "--to-csv", "--sort-by", "zz")
+        self.assertEqual(code, 1)
+        self.assertIn("--sort-by names unknown column: zz", err)
+
+    def test_sort_unit_mixed_types(self):
+        rows = [{"v": "b"}, {"v": 10}, {"v": None}, {"v": True},
+                {"v": 9}, {"v": "a"}, {"v": False}]
+        ordered = [r["v"] for r in csv_to_json.sort_rows(rows, "v")]
+        self.assertEqual(ordered, [None, False, True, 9, 10, "a", "b"])
+
+    def test_sort_unit_missing_column_sorts_as_null(self):
+        rows = [{"a": 2}, {"b": 1}, {"a": 1}]
+        self.assertEqual([r.get("a") for r in
+                          csv_to_json.sort_rows(rows, "a")],
+                         [None, 1, 2])
+
+
+class TestToCsvIgnoredFlags(unittest.TestCase):
+    """--to-csv with --indent / --no-infer (v1.8.0 fix): both used to
+    be silently ignored — the conversion never indents JSON or infers
+    CSV cell types — so a typo'd flag looked like it did something."""
+
+    def test_indent_rejected_with_to_csv(self):
+        jf = Path(tempfile.mkdtemp()) / "data.json"
+        jf.write_text('[{"a": 1}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(jf), "--to-csv", "--indent", "4")
+        self.assertEqual(code, 2)
+        self.assertIn("--indent only applies to CSV -> JSON", err)
+
+    def test_no_infer_rejected_with_to_csv(self):
+        jf = Path(tempfile.mkdtemp()) / "data.json"
+        jf.write_text('[{"a": 1}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(jf), "--to-csv", "--no-infer")
+        self.assertEqual(code, 2)
+        self.assertIn("--no-infer only applies to CSV -> JSON", err)
+
+
 if __name__ == "__main__":
     unittest.main()

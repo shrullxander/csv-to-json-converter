@@ -89,6 +89,25 @@ nesting. An unknown column name is an error listing the available
 columns, like `--columns`. A filter value containing `=` is fine —
 only the first `=` splits the name from the value.
 
+Sort rows by a column before output:
+
+```bash
+python csv_to_json.py data.csv --sort-by age
+python csv_to_json.py data.csv --sort-by score --limit 3   # top 3 by score
+python csv_to_json.py data.json --to-csv --sort-by name
+```
+
+`--sort-by COLUMN` sorts ascending and stable — rows that tie keep
+their input order. Numbers sort numerically (9 before 10, not "10"
+before "9"); strings sort as text (case-sensitive); null/empty sorts
+first, then booleans (false before true), then numbers, then strings,
+then nested values. It works for CSV, `.xlsx`, and `--to-csv`, runs
+after `--filter` and before `--columns`/`--rename`/`--limit`/`--offset`
+(so you can sort by a column you do not output, and the window takes
+the top rows of the sorted order), and with `--nested` the name refers
+to the flat header before nesting. An unknown column name is an error
+listing the available columns, like `--columns`.
+
 ### Nested JSON output (`--nested`)
 
 Dot-notation headers become nested objects — handy for config-like CSVs:
@@ -211,6 +230,7 @@ diff data.csv back.csv   # identical for plain values
 | `--columns A,B` | Output only these columns, in this order (names must match the header, or the JSON keys for `--to-csv`; with `--nested`, names refer to the flat header). |
 | `--filter COL=VALUE` | Keep only rows where column `COL` equals `VALUE` (exact, case-sensitive); repeatable, rows must match all filters. Works for CSV, `.xlsx`, and `--to-csv`; runs before `--columns` and `--limit`/`--offset`. |
 | `--rename OLD=NEW,...` | Rename columns in the output (`--rename name=full_name,age=years`). Applies after `--filter`/`--columns` (which use the original names) and before `--nested`; in `--to-csv` mode the new names become the CSV header. Renaming to an existing name, or two columns to the same name, is an error. |
+| `--sort-by COLUMN` | Sort rows by this column before output (ascending, stable; numbers sort numerically, strings as text; null sorts first). Runs after `--filter` and before `--columns`/`--rename`/`--limit`/`--offset`. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 

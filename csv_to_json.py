@@ -6,13 +6,13 @@ Usage:
                             [--delimiter C] [--no-infer]
                             [--limit N] [--offset N] [--nested]
                             [--columns A,B] [--filter COL=VALUE ...]
-                            [--rename OLD=NEW,...]
+                            [--rename OLD=NEW,...] [--sort-by COLUMN]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...]
     python csv_to_json.py input.json --to-csv [--out output.csv]
                             [--delimiter C] [--limit N] [--offset N]
-                            [--filter COL=VALUE ...]
+                            [--filter COL=VALUE ...] [--sort-by COLUMN]
 
 CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
 the file when --delimiter is omitted; --delimiter overrides the guess.
@@ -55,6 +55,18 @@ in the output (or renaming two columns to the same name) is an error,
 as is renaming a column that is not in the output. In JSON -> CSV mode
 the renamed names become the CSV header row.
 
+--sort-by COLUMN sorts the rows by that column before output
+(ascending, stable — rows that tie keep their input order). Numbers
+sort numerically, so 9 comes before 10; strings sort as text
+(case-sensitive); null/empty sorts first, then booleans (false before
+true), then numbers, then strings, then nested objects/arrays (by
+their compact JSON spelling). It applies after --filter and before
+--columns/--rename/--limit/--offset, so it sorts by the original
+column names (like --filter) and the window takes the top rows of the
+sorted order. An unknown column name is an error naming the available
+columns, like --columns. It applies to CSV, .xlsx, and --to-csv input.
+With --nested, the name refers to the flat header before nesting.
+
 Blank data rows — a completely empty line, a line holding only the
 delimiter (",,") or only whitespace — are skipped, not converted into
 an all-null object.
@@ -90,7 +102,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -291,6 +303,52 @@ def filter_rows(rows: list[dict],
     return [row for row in rows
             if all(_filter_text(row.get(col)) == value
                    for col, value in filters)]
+
+
+def _validate_sort_by(column: str, available: list[str]) -> None:
+    """Reject a --sort-by name that is not a real column.
+
+    Raises ConversionError naming the unknown column and the available
+    columns, like _validate_columns for --columns.
+    """
+    if column not in available:
+        raise ConversionError(
+            "--sort-by names unknown column: " + column
+            + "; available columns: " + ", ".join(available)
+        )
+
+
+def _sort_key(value) -> tuple:
+    """One value's sort key for --sort-by.
+
+    A total order across JSON types, so a column mixing types still
+    sorts deterministically: null/empty first, then booleans (false
+    before true), then numbers numerically (9 before 10, not "10"
+    before "9"), then strings as text (case-sensitive), then nested
+    objects/arrays by their compact JSON spelling. Booleans are
+    checked before numbers because in Python bool is a subclass of
+    int (True == 1), so without the check True would sort as the
+    number 1.
+    """
+    if value is None:
+        return (0, 0, "")
+    if isinstance(value, bool):
+        return (1, int(value), "")
+    if isinstance(value, (int, float)):
+        return (2, value, "")
+    if isinstance(value, str):
+        return (3, 0, value)
+    return (4, 0, json.dumps(value, ensure_ascii=False))
+
+
+def sort_rows(rows: list[dict], column: str) -> list[dict]:
+    """Sort rows by *column* (--sort-by), ascending.
+
+    Python's sort is stable, so rows that tie on the column keep
+    their input order. A row missing the column sorts as null (first).
+    Callers validate the column first with _validate_sort_by().
+    """
+    return sorted(rows, key=lambda row: _sort_key(row.get(column)))
 
 
 def read_csv(path: Path, delimiter: str | None, infer: bool,
@@ -727,6 +785,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "name, or to the same name twice, is an error",
     )
     parser.add_argument(
+        "--sort-by", metavar="COLUMN", default=None,
+        help="sort rows by this column before output (ascending, "
+             "stable; numbers sort numerically, strings as text; "
+             "null sorts first); applies after --filter and before "
+             "--columns/--rename/--limit/--offset, so the name refers "
+             "to the original column (like --filter); an unknown name "
+             "is an error naming the available columns",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -748,6 +815,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--offset must be 0 or greater")
     if args.nested and args.to_csv:
         parser.error("--nested only applies to CSV -> JSON, not --to-csv")
+    if args.to_csv and args.no_infer:
+        # --no-infer controls CSV cell type inference, which --to-csv
+        # never does (its values already have JSON types); it used to
+        # be silently ignored here, so a typo'd flag looked like it
+        # did something while the conversion ignored it.
+        parser.error("--no-infer only applies to CSV -> JSON, not --to-csv")
+    if args.to_csv and args.indent != 2:
+        # --indent only affects JSON output, which --to-csv never
+        # produces; same silent-ignore as --no-infer above. The
+        # default 2 is indistinguishable from an explicit --indent 2,
+        # which is a no-op either way, so only a changed value errors.
+        parser.error("--indent only applies to CSV -> JSON, not --to-csv")
     if args.columns is not None:
         columns = [c.strip() for c in args.columns.split(",")]
         if any(c == "" for c in columns):
@@ -822,6 +901,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.filters is not None:
                 _validate_filters(args.filters, available)
                 rows = filter_rows(rows, args.filters)
+            if args.sort_by is not None:
+                # Sorting applies to the flat rows, after --filter and
+                # before --columns drops columns — so a sort column
+                # need not be output.
+                _validate_sort_by(args.sort_by, available)
+                rows = sort_rows(rows, args.sort_by)
             if args.columns is not None:
                 _validate_columns(args.columns, available)
                 rows = select_columns(rows, args.columns)
@@ -856,6 +941,16 @@ def main(argv: list[str] | None = None) -> int:
                 # Filtering applies to the flat rows, before --columns
                 # drops columns and before --nested nests them.
                 rows = filter_rows(rows, args.filters)
+            if args.sort_by is not None:
+                # Sorting applies to the flat rows, after --filter and
+                # before --columns/--rename/--nested — so a sort column
+                # need not be output, and the names are the flat
+                # headers. With no rows left there is nothing to
+                # validate against, so the sort is a no-op (same rule
+                # as --rename on an empty result).
+                if rows:
+                    _validate_sort_by(args.sort_by, list(rows[0].keys()))
+                rows = sort_rows(rows, args.sort_by)
             if args.columns is not None:
                 # Selection applies to the flat rows, before --nested
                 # turns dot-notation headers into objects.
