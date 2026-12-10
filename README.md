@@ -108,6 +108,26 @@ the top rows of the sorted order), and with `--nested` the name refers
 to the flat header before nesting. An unknown column name is an error
 listing the available columns, like `--columns`.
 
+Group rows by a column's value:
+
+```bash
+python csv_to_json.py data.csv --group-by city
+python csv_to_json.py data.csv --group-by city --columns name
+```
+
+Instead of an array, the output is a JSON object mapping each
+distinct value to the array of rows with that value, keys in
+first-seen order. Empty/missing values group under `""`; numbers use
+their plain spelling (`36`, not `"36.0"`), booleans become
+`"true"`/`"false"`. It works for CSV and `.xlsx`, runs after
+`--filter`/`--sort-by` and before `--columns`/`--rename`/`--nested`
+(so the name is the original column, the group column need not be
+output, and grouped rows are nested like any other when `--nested`
+is on), and the `--limit`/`--offset` window counts flat rows before
+grouping. An unknown column name is an error listing the available
+columns, like `--columns`. `--group-by` is CSV → JSON only; with
+`--to-csv` it is a usage error.
+
 ### Nested JSON output (`--nested`)
 
 Dot-notation headers become nested objects — handy for config-like CSVs:
@@ -231,6 +251,7 @@ diff data.csv back.csv   # identical for plain values
 | `--filter COL=VALUE` | Keep only rows where column `COL` equals `VALUE` (exact, case-sensitive); repeatable, rows must match all filters. Works for CSV, `.xlsx`, and `--to-csv`; runs before `--columns` and `--limit`/`--offset`. |
 | `--rename OLD=NEW,...` | Rename columns in the output (`--rename name=full_name,age=years`). Applies after `--filter`/`--columns` (which use the original names) and before `--nested`; in `--to-csv` mode the new names become the CSV header. Renaming to an existing name, or two columns to the same name, is an error. |
 | `--sort-by COLUMN` | Sort rows by this column before output (ascending, stable; numbers sort numerically, strings as text; null sorts first). Runs after `--filter` and before `--columns`/`--rename`/`--limit`/`--offset`. |
+| `--group-by COLUMN` | Group the output rows by this column: emit a JSON object mapping each distinct value to its rows (keys in first-seen order; empty/missing values group under `""`). Runs after `--filter`/`--sort-by` and before `--columns`/`--rename`/`--nested`; the `--limit`/`--offset` window counts flat rows before grouping. CSV → JSON only. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 
@@ -265,7 +286,10 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
 - **Ragged rows are rejected on extra fields, padded on missing ones.** A row
   with more fields than the header is an error; a row with fewer fields gets
   `null` for the missing columns. A header with duplicate column names is
-  rejected — duplicate names would silently drop data.
+  rejected — duplicate names would silently drop data. (`.xlsx` only: a
+  value — or a styled-but-empty cell — in a far column used to make every
+  row look too long and reject a good sheet; trailing empty cells are now
+  ignored, and a genuinely long row is blamed on its own line.)
 - **Blank data rows are skipped.** A completely empty line, a line holding
   only the delimiter (`,,`), or a whitespace-only line produces no row in
   the output. A row is blank only when *every* field is empty, so a row

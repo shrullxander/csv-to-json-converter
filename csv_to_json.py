@@ -7,6 +7,7 @@ Usage:
                             [--limit N] [--offset N] [--nested]
                             [--columns A,B] [--filter COL=VALUE ...]
                             [--rename OLD=NEW,...] [--sort-by COLUMN]
+                            [--group-by COLUMN]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...]
@@ -67,6 +68,19 @@ sorted order. An unknown column name is an error naming the available
 columns, like --columns. It applies to CSV, .xlsx, and --to-csv input.
 With --nested, the name refers to the flat header before nesting.
 
+--group-by COLUMN groups the output rows by that column: the output
+becomes a JSON object mapping each distinct value to the array of
+rows with that value, keys in first-seen order, rows keeping their
+shape (including --nested). The key is the cell rendered as text,
+like --filter comparison (numbers by plain spelling, booleans as
+"true"/"false"); empty/missing values group under "". It applies
+after --filter/--sort-by and before --columns/--rename/--nested, so
+the name is the original column (like --filter/--sort-by) and the
+group column need not be output. The --limit/--offset window counts
+flat rows before grouping. An unknown column name is an error naming
+the available columns, like --columns. It applies to CSV and .xlsx
+input; it is not valid with --to-csv.
+
 Blank data rows — a completely empty line, a line holding only the
 delimiter (",,") or only whitespace — are skipped, not converted into
 an all-null object.
@@ -102,7 +116,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -351,6 +365,44 @@ def sort_rows(rows: list[dict], column: str) -> list[dict]:
     return sorted(rows, key=lambda row: _sort_key(row.get(column)))
 
 
+def _validate_group_by(column: str, available: list[str]) -> None:
+    """Reject a --group-by name that is not a real column.
+
+    Raises ConversionError naming the unknown column and the available
+    columns, like _validate_columns for --columns.
+    """
+    if column not in available:
+        raise ConversionError(
+            "--group-by names unknown column: " + column
+            + "; available columns: " + ", ".join(available)
+        )
+
+
+def _group_key(value) -> str:
+    """One row's group key for --group-by: the cell rendered as text.
+
+    Reuses _filter_text, so the key spelling matches --filter
+    comparison: null/empty is "", booleans are "true"/"false",
+    numbers use their plain spelling (36, 9.5), strings are
+    unchanged. A row missing the column groups under "".
+    """
+    return _filter_text(value)
+
+
+def group_rows(rows: list[dict], column: str) -> dict:
+    """Group rows by *column* (--group-by) into an insertion-ordered
+    dict mapping each distinct value to its rows.
+
+    Keys appear in first-seen order (dicts preserve insertion order);
+    rows inside a group keep their order and shape. Callers validate
+    the column first with _validate_group_by().
+    """
+    grouped: dict = {}
+    for row in rows:
+        grouped.setdefault(_group_key(row.get(column)), []).append(row)
+    return grouped
+
+
 def read_csv(path: Path, delimiter: str | None, infer: bool,
              columns: list[str] | None = None,
              filters: list[tuple[str, str]] | None = None) -> list[dict]:
@@ -526,6 +578,16 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
         header = next(rows_iter)
     except StopIteration:
         raise ConversionError("input file is empty (no header row found)")
+    # openpyxl pads every row to the sheet's widest row, so a value —
+    # or even a styled-but-empty cell — in a far column makes the
+    # header (and every data row) look longer than it is; a trailing
+    # run of empty cells is padding, not columns. Drop it before the
+    # header is read, or a good sheet is rejected with a bogus
+    # "empty column name" error (see the long-row check below, which
+    # trims the same way).
+    header = list(header)
+    while header and header[-1] is None:
+        header.pop()
     fieldnames = [_xlsx_header_cell(c, i) for i, c in enumerate(header)]
     if len(set(fieldnames)) != len(fieldnames):
         dupes = sorted({name for name in fieldnames
@@ -541,6 +603,12 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
     rows: list[dict] = []
     for line_no, values in enumerate(rows_iter, start=2):
         values = list(values)
+        # Same padding as the header above: drop trailing empty cells
+        # before the long-row check, or a value in a far column on
+        # one row makes every other (innocent) row look too long and
+        # the error blames the wrong line.
+        while values and values[-1] is None:
+            values.pop()
         if len(values) > len(fieldnames):
             raise ConversionError(
                 f"line {line_no}: row has more fields than the header "
@@ -622,7 +690,7 @@ def apply_window(rows: list[dict], offset: int, limit: int | None) -> list[dict]
     return rows
 
 
-def write_json(rows: list[dict], out: Path | None, indent: int) -> None:
+def write_json(rows: list[dict] | dict, out: Path | None, indent: int) -> None:
     text = json.dumps(rows, indent=indent, ensure_ascii=False) + "\n"
     if out is None:
         sys.stdout.write(text)
@@ -794,6 +862,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "is an error naming the available columns",
     )
     parser.add_argument(
+        "--group-by", metavar="COLUMN", default=None,
+        help="group the output rows by this column: emit a JSON "
+             "object mapping each distinct value to the array of rows "
+             "with that value (keys in first-seen order; empty or "
+             "missing values group under \"\"); applies after "
+             "--filter/--sort-by and before --columns/--rename, so "
+             "the name refers to the original column (like "
+             "--filter/--sort-by) and the group column need not be "
+             "output; the --limit/--offset window counts flat rows "
+             "before grouping; an unknown name is an error naming "
+             "the available columns; not valid with --to-csv",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -815,6 +896,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--offset must be 0 or greater")
     if args.nested and args.to_csv:
         parser.error("--nested only applies to CSV -> JSON, not --to-csv")
+    if args.group_by is not None and args.to_csv:
+        parser.error("--group-by only applies to CSV -> JSON, not --to-csv")
     if args.to_csv and args.no_infer:
         # --no-infer controls CSV cell type inference, which --to-csv
         # never does (its values already have JSON types); it used to
@@ -951,6 +1034,26 @@ def main(argv: list[str] | None = None) -> int:
                 if rows:
                     _validate_sort_by(args.sort_by, list(rows[0].keys()))
                 rows = sort_rows(rows, args.sort_by)
+            group_keys: list[str] | None = None
+            if args.group_by is not None:
+                # Grouping applies to the flat rows, after --filter
+                # and --sort-by and before --columns/--rename/--nested
+                # — so the name is the flat header (like --filter and
+                # --sort-by) and the group column need not be output.
+                # The --limit/--offset window counts flat rows, so it
+                # runs here, before grouping; the keys are captured
+                # now because --columns/--rename may drop or rename
+                # the group column afterwards. With no rows left and
+                # no --columns there is nothing to validate against,
+                # so the grouping is a no-op (same rule as
+                # --sort-by/--rename on an empty result).
+                if rows:
+                    _validate_group_by(args.group_by, list(rows[0].keys()))
+                elif args.columns is not None:
+                    _validate_group_by(args.group_by, args.columns)
+                rows = apply_window(rows, args.offset, args.limit)
+                group_keys = [_group_key(row.get(args.group_by))
+                              for row in rows]
             if args.columns is not None:
                 # Selection applies to the flat rows, before --nested
                 # turns dot-notation headers into objects.
@@ -968,8 +1071,14 @@ def main(argv: list[str] | None = None) -> int:
                 rows = rename_rows(rows, args.rename)
             if args.nested:
                 rows = nest_rows(rows)
-            rows = apply_window(rows, args.offset, args.limit)
-            write_json(rows, out_path, args.indent)
+            if group_keys is not None:
+                grouped: dict = {}
+                for key, row in zip(group_keys, rows):
+                    grouped.setdefault(key, []).append(row)
+                write_json(grouped, out_path, args.indent)
+            else:
+                rows = apply_window(rows, args.offset, args.limit)
+                write_json(rows, out_path, args.indent)
     except ConversionError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

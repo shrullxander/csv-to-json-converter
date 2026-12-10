@@ -966,5 +966,224 @@ class TestToCsvIgnoredFlags(unittest.TestCase):
         self.assertIn("--no-infer only applies to CSV -> JSON", err)
 
 
+class GroupByTests(unittest.TestCase):
+    """--group-by COLUMN (v1.9.0): group rows by a column value."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text(
+            "name,city,age,active\n"
+            "Ada,Paris,36,true\n"
+            "Grace,Paris,28,false\n"
+            "Alan,Lyon,41,true\n"
+            "Marie,,33,false\n"
+            "Bob,Paris,28,true\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def test_basic_grouping(self):
+        grouped = self._convert(self.csv, "--group-by", "city")
+        self.assertEqual(grouped, {
+            "Paris": [
+                {"name": "Ada", "city": "Paris", "age": 36, "active": True},
+                {"name": "Grace", "city": "Paris", "age": 28, "active": False},
+                {"name": "Bob", "city": "Paris", "age": 28, "active": True},
+            ],
+            "Lyon": [
+                {"name": "Alan", "city": "Lyon", "age": 41, "active": True},
+            ],
+            "": [
+                {"name": "Marie", "city": None, "age": 33, "active": False},
+            ],
+        })
+
+    def test_keys_in_first_seen_order(self):
+        # Lyon appears first in this file, so it is the first key even
+        # though Paris has more rows.
+        path = self.dir / "order.csv"
+        path.write_text("city,name\nLyon,Alan\nParis,Ada\nLyon,Marie\n"
+                        "Paris,Grace\n", encoding="utf-8")
+        grouped = self._convert(path, "--group-by", "city")
+        self.assertEqual(list(grouped), ["Lyon", "Paris"])
+        self.assertEqual([r["name"] for r in grouped["Lyon"]],
+                         ["Alan", "Marie"])
+
+    def test_empty_value_groups_under_empty_key(self):
+        grouped = self._convert(self.csv, "--group-by", "city")
+        self.assertIn("", grouped)
+        self.assertEqual([r["name"] for r in grouped[""]], ["Marie"])
+
+    def test_group_by_numeric_column_uses_plain_spelling(self):
+        grouped = self._convert(self.csv, "--group-by", "age")
+        self.assertEqual(list(grouped), ["36", "28", "41", "33"])
+        self.assertEqual([r["name"] for r in grouped["28"]],
+                         ["Grace", "Bob"])
+
+    def test_group_by_boolean_column(self):
+        grouped = self._convert(self.csv, "--group-by", "active")
+        self.assertEqual(list(grouped), ["true", "false"])
+        self.assertEqual([r["name"] for r in grouped["true"]],
+                         ["Ada", "Alan", "Bob"])
+
+    def test_unknown_group_column_rejected(self):
+        code, _, err = run_cli(str(self.csv), "--group-by", "zz")
+        self.assertEqual(code, 1)
+        self.assertIn("--group-by names unknown column: zz", err)
+        self.assertIn("available columns: name, city, age, active", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_group_by_with_to_csv_rejected(self):
+        jf = self.dir / "data.json"
+        jf.write_text('[{"a": 1}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(jf), "--to-csv", "--group-by", "a")
+        self.assertEqual(code, 2)
+        self.assertIn("--group-by only applies to CSV -> JSON", err)
+
+    def test_group_by_column_dropped_by_columns(self):
+        # Grouping runs before --columns, so the group column need
+        # not be output — same rule as --sort-by.
+        grouped = self._convert(self.csv, "--group-by", "city",
+                                "--columns", "name")
+        self.assertEqual(grouped, {
+            "Paris": [{"name": "Ada"}, {"name": "Grace"}, {"name": "Bob"}],
+            "Lyon": [{"name": "Alan"}],
+            "": [{"name": "Marie"}],
+        })
+
+    def test_composes_with_filter_sort_columns_and_limit(self):
+        # Filter first (age=28 -> Grace, Bob), sort by name (Bob
+        # before Grace), window takes the first flat row (Bob), then
+        # group; --columns keeps only the name.
+        grouped = self._convert(
+            self.csv, "--group-by", "city", "--filter", "age=28",
+            "--sort-by", "name", "--columns", "name", "--limit", "1")
+        self.assertEqual(grouped, {"Paris": [{"name": "Bob"}]})
+
+    def test_composes_with_offset(self):
+        # Window counts flat rows before grouping: skip the first
+        # two rows (Ada, Grace), group the rest.
+        grouped = self._convert(self.csv, "--group-by", "city",
+                                "--offset", "2")
+        self.assertEqual(list(grouped), ["Lyon", "", "Paris"])
+        self.assertEqual([r["name"] for r in grouped["Paris"]], ["Bob"])
+
+    def test_composes_with_nested(self):
+        path = self.dir / "nested.csv"
+        path.write_text("user.name,user.city\nAda,Paris\nGrace,Paris\n"
+                        "Alan,Lyon\n", encoding="utf-8")
+        grouped = self._convert(path, "--group-by", "user.city", "--nested")
+        self.assertEqual(grouped, {
+            "Paris": [{"user": {"name": "Ada", "city": "Paris"}},
+                      {"user": {"name": "Grace", "city": "Paris"}}],
+            "Lyon": [{"user": {"name": "Alan", "city": "Lyon"}}],
+        })
+
+    def test_no_matching_rows_groups_to_empty_object(self):
+        grouped = self._convert(self.csv, "--group-by", "city",
+                                "--filter", "city=Rome")
+        self.assertEqual(grouped, {})
+
+    def test_group_unit(self):
+        rows = [{"c": 1, "n": "a"}, {"c": 2, "n": "b"}, {"c": 1, "n": "c"},
+                {"n": "d"}]
+        # Keys are the cell rendered as text (numbers by plain
+        # spelling); a row missing the column groups under "".
+        self.assertEqual(csv_to_json.group_rows(rows, "c"),
+                         {"1": [rows[0], rows[2]], "2": [rows[1]],
+                          "": [rows[3]]})
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_group_by_xlsx(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["name", "city"])
+        ws.append(["Ada", "Paris"])
+        ws.append(["Grace", "Paris"])
+        ws.append(["Alan", "Lyon"])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        grouped = self._convert(path, "--group-by", "city")
+        self.assertEqual(grouped, {
+            "Paris": [{"name": "Ada", "city": "Paris"},
+                      {"name": "Grace", "city": "Paris"}],
+            "Lyon": [{"name": "Alan", "city": "Lyon"}],
+        })
+
+
+@unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+class XlsxPaddingTests(unittest.TestCase):
+    """read_xlsx used to count openpyxl's padding as real columns:
+    one value (or even a styled-but-empty cell) in a far column made
+    every row — header included — look too long, so a good sheet was
+    rejected with a bogus "empty column name" error (v1.9.0 fix)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_xlsx(self, sheets, name="data.xlsx"):
+        wb = openpyxl.Workbook()
+        first = True
+        for title, rows in sheets.items():
+            ws = wb.active if first else wb.create_sheet(title)
+            ws.title = title
+            for row in rows:
+                ws.append(row)
+            first = False
+        path = self.dir / name
+        wb.save(path)
+        return path
+
+    def test_styled_empty_far_cell_no_longer_rejects_sheet(self):
+        # A cell with only formatting in column F must not reject a
+        # two-column sheet: it holds no data.
+        from openpyxl.styles import PatternFill
+        path = self._write_xlsx({"Sheet": [
+            ["a", "b"], [1, 2], [3, 4]]})
+        wb = openpyxl.load_workbook(path)
+        wb.active["F3"].fill = PatternFill("solid", fgColor="FF0000")
+        wb.save(path)
+        self.assertEqual(csv_to_json.read_xlsx(path, None, True),
+                         [{"a": 1, "b": 2}, {"a": 3, "b": 4}])
+
+    def test_far_value_blames_the_offending_row_not_the_header(self):
+        # A real value in column D on row 3 is a long row — but the
+        # error must name line 3, not the header or the innocent
+        # row 2 (both used to be blamed: the header failed first
+        # with a bogus "empty column name").
+        path = self._write_xlsx({"Sheet": [
+            ["a", "b"], [1, 2], [3, 4, None, 99]]})
+        with self.assertRaisesRegex(csv_to_json.ConversionError,
+                                    r"line 3: row has more fields"):
+            csv_to_json.read_xlsx(path, None, True)
+
+    def test_trailing_empty_cells_are_not_extra_fields(self):
+        # Rows padded with trailing empties (e.g. from a far value
+        # elsewhere) are fine as long as they hold no extra data.
+        path = self._write_xlsx({"Sheet": [
+            ["a", "b"], [1, 2, None, None], [3, 4]]})
+        self.assertEqual(csv_to_json.read_xlsx(path, None, True),
+                         [{"a": 1, "b": 2}, {"a": 3, "b": 4}])
+
+    def test_genuine_long_row_still_rejected(self):
+        path = self._write_xlsx({"Sheet": [
+            ["a", "b"], [1, 2, 3]]})
+        with self.assertRaisesRegex(csv_to_json.ConversionError,
+                                    r"line 2: row has more fields"):
+            csv_to_json.read_xlsx(path, None, True)
+
+
 if __name__ == "__main__":
     unittest.main()
