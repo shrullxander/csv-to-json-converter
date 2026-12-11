@@ -4,6 +4,14 @@ A small command-line tool that converts CSV to JSON and JSON back to
 CSV, with sensible type inference. It also reads Excel `.xlsx` files
 (needs the optional `openpyxl` package).
 
+## What's new in 1.10.0
+
+- `--stats`: summarise a CSV/`.xlsx` file instead of converting it —
+  row count plus, per column, its type, non-null/null counts,
+  distinct count, and min/max/mean for numeric columns.
+- `--to-csv` now rejects JSON numbers that overflow float64 (`1e999`):
+  they used to be written out as bare `inf`, destroying the value.
+
 ## Install
 
 Requires Python 3.10 or newer. No third-party packages for the CSV ↔
@@ -127,6 +135,39 @@ is on), and the `--limit`/`--offset` window counts flat rows before
 grouping. An unknown column name is an error listing the available
 columns, like `--columns`. `--group-by` is CSV → JSON only; with
 `--to-csv` it is a usage error.
+
+Summarise a file instead of converting it:
+
+```bash
+python csv_to_json.py data.csv --stats
+python csv_to_json.py data.csv --stats --filter city=Paris --limit 100
+```
+
+Instead of the rows, the output is a summary object:
+
+```json
+{
+  "rows": 4,
+  "columns": {
+    "name": {"type": "string", "count": 4, "null": 0, "distinct": 4},
+    "age": {"type": "number", "count": 4, "null": 0, "distinct": 4,
+            "min": 28, "max": 41, "mean": 34.5},
+    "active": {"type": "boolean", "count": 4, "null": 0, "distinct": 2}
+  }
+}
+```
+
+`type` is the single JSON type of the column's non-null values
+(`"string"`, `"number"`, `"boolean"`, `"mixed"` when they differ, or
+`"null"` when every value is null); `count` is the non-null count,
+`null` the null count, and `distinct` the number of distinct
+non-null values. Numeric columns also get `min`, `max`, and `mean`
+(a float, even for all-int columns). It works for CSV and `.xlsx`,
+applies after `--filter`/`--sort-by`/`--columns`/`--rename`/
+`--limit`/`--offset` — so it summarises the filtered, selected,
+renamed window, under the output column names — and takes `--indent`
+and `--out` like normal output. It is not valid with `--to-csv`,
+`--nested`, or `--group-by`.
 
 ### Nested JSON output (`--nested`)
 
@@ -252,6 +293,7 @@ diff data.csv back.csv   # identical for plain values
 | `--rename OLD=NEW,...` | Rename columns in the output (`--rename name=full_name,age=years`). Applies after `--filter`/`--columns` (which use the original names) and before `--nested`; in `--to-csv` mode the new names become the CSV header. Renaming to an existing name, or two columns to the same name, is an error. |
 | `--sort-by COLUMN` | Sort rows by this column before output (ascending, stable; numbers sort numerically, strings as text; null sorts first). Runs after `--filter` and before `--columns`/`--rename`/`--limit`/`--offset`. |
 | `--group-by COLUMN` | Group the output rows by this column: emit a JSON object mapping each distinct value to its rows (keys in first-seen order; empty/missing values group under `""`). Runs after `--filter`/`--sort-by` and before `--columns`/`--rename`/`--nested`; the `--limit`/`--offset` window counts flat rows before grouping. CSV → JSON only. |
+| `--stats` | CSV → JSON: emit a row/column summary instead of the rows (row count; per column: type, non-null/null counts, distinct count, and min/max/mean for numeric columns). Applies after `--filter`/`--sort-by`/`--columns`/`--rename`/`--limit`/`--offset`, under the output column names. Not valid with `--to-csv`, `--nested`, or `--group-by`. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 
@@ -301,6 +343,10 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
   files (gigabytes) will use a lot of RAM. There is no streaming mode.
 - **No schema validation.** The tool converts structure, it does not check
   that values match any expected type or range.
+- **`--to-csv` rejects numbers that overflow float64.** A literal like
+  `1e999` is valid JSON text but has no float64 value; it used to be
+  written out as bare `inf`. (CSV → JSON keeps such cells as strings
+  for the same reason; `nan`/`inf` literals were already rejected.)
 - **UTF-8 only.** Input is read as UTF-8 (a BOM is tolerated). Other
   encodings (e.g. Latin-1, UTF-16) are not supported.
 - **Quoting follows Python's `csv` module** (RFC 4180 style). Exotic quoting

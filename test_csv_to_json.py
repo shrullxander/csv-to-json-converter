@@ -1185,5 +1185,219 @@ class XlsxPaddingTests(unittest.TestCase):
             csv_to_json.read_xlsx(path, None, True)
 
 
+class StatsTests(unittest.TestCase):
+    """--stats (v1.10.0): summarise the rows that would be output."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text(
+            "name,age,score,active,note\n"
+            "Ada,36,9.5,true,hi\n"
+            "Grace,28,10,false,\n"
+            "Alan,41,9.5,true,hi\n"
+            "Marie,33,,false,bye\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def test_basic_stats(self):
+        stats = self._convert(self.csv, "--stats")
+        self.assertEqual(stats["rows"], 4)
+        self.assertEqual(stats["columns"]["name"],
+                         {"type": "string", "count": 4, "null": 0,
+                          "distinct": 4})
+        self.assertEqual(stats["columns"]["age"],
+                         {"type": "number", "count": 4, "null": 0,
+                          "distinct": 4, "min": 28, "max": 41,
+                          "mean": 34.5})
+        self.assertEqual(stats["columns"]["active"],
+                         {"type": "boolean", "count": 4, "null": 0,
+                          "distinct": 2})
+        # score has one null; min/max/mean cover the three numbers.
+        self.assertEqual(stats["columns"]["score"],
+                         {"type": "number", "count": 3, "null": 1,
+                          "distinct": 2, "min": 9.5, "max": 10,
+                          "mean": 29.0 / 3})
+        # note: "hi" twice and "bye" once, so 2 distinct values over
+        # 3 non-null rows.
+        self.assertEqual(stats["columns"]["note"],
+                         {"type": "string", "count": 3, "null": 1,
+                          "distinct": 2})
+
+    def test_column_order_matches_output(self):
+        stats = self._convert(self.csv, "--stats")
+        self.assertEqual(list(stats["columns"]),
+                         ["name", "age", "score", "active", "note"])
+
+    def test_stats_with_filter_and_window(self):
+        # Filter first (active=true -> Ada, Alan), window takes the
+        # first of those; the summary covers that one row only.
+        stats = self._convert(self.csv, "--stats",
+                              "--filter", "active=true", "--limit", "1")
+        self.assertEqual(stats["rows"], 1)
+        self.assertEqual(stats["columns"]["age"],
+                         {"type": "number", "count": 1, "null": 0,
+                          "distinct": 1, "min": 36, "max": 36,
+                          "mean": 36.0})
+
+    def test_stats_with_columns_and_rename(self):
+        # --columns selects (and orders) the summarised columns;
+        # --rename renames them in the summary, like in the output.
+        stats = self._convert(self.csv, "--stats",
+                              "--columns", "age,name",
+                              "--rename", "age=years")
+        self.assertEqual(list(stats["columns"]), ["years", "name"])
+        self.assertEqual(stats["columns"]["years"]["mean"], 34.5)
+
+    def test_stats_with_no_infer(self):
+        # With --no-infer every cell is a string, so age is a string
+        # column with no min/max/mean.
+        stats = self._convert(self.csv, "--stats", "--no-infer")
+        self.assertEqual(stats["columns"]["age"]["type"], "string")
+        self.assertNotIn("min", stats["columns"]["age"])
+        self.assertEqual(stats["columns"]["age"]["distinct"], 4)
+
+    def test_stats_empty_result(self):
+        stats = self._convert(self.csv, "--stats",
+                              "--filter", "name=Nobody")
+        self.assertEqual(stats, {"rows": 0, "columns": {}})
+
+    def test_stats_empty_result_with_columns(self):
+        # With --columns the selected names are still summarised,
+        # all counts zero.
+        stats = self._convert(self.csv, "--stats",
+                              "--filter", "name=Nobody",
+                              "--columns", "age,name")
+        self.assertEqual(stats, {
+            "rows": 0,
+            "columns": {
+                "age": {"type": "null", "count": 0, "null": 0,
+                        "distinct": 0},
+                "name": {"type": "null", "count": 0, "null": 0,
+                         "distinct": 0},
+            }})
+
+    def test_stats_all_null_column(self):
+        path = self.dir / "nulls.csv"
+        path.write_text("a,b\n,1\n,2\n", encoding="utf-8")
+        stats = self._convert(path, "--stats")
+        self.assertEqual(stats["columns"]["a"],
+                         {"type": "null", "count": 0, "null": 2,
+                          "distinct": 0})
+
+    def test_stats_to_file(self):
+        out_path = self.dir / "stats.json"
+        code, out, err = run_cli(str(self.csv), "--stats",
+                                 "--out", str(out_path))
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out, "")
+        self.assertEqual(json.loads(out_path.read_text(encoding="utf-8"))["rows"], 4)
+
+    def test_stats_rejected_with_to_csv(self):
+        jf = self.dir / "data.json"
+        jf.write_text('[{"a": 1}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(jf), "--to-csv", "--stats")
+        self.assertEqual(code, 2)
+        self.assertIn("--stats only applies to CSV -> JSON", err)
+
+    def test_stats_rejected_with_nested(self):
+        code, _, err = run_cli(str(self.csv), "--stats", "--nested")
+        self.assertEqual(code, 2)
+        self.assertIn("--stats cannot be combined with --nested", err)
+
+    def test_stats_rejected_with_group_by(self):
+        code, _, err = run_cli(str(self.csv), "--stats", "--group-by", "active")
+        self.assertEqual(code, 2)
+        self.assertIn("--stats cannot be combined with --group-by", err)
+
+    def test_stats_unit_mixed_types(self):
+        # 36 (number) and "36" (string) are distinct values; the
+        # column type is mixed and gets no min/max/mean.
+        self.assertEqual(
+            csv_to_json.column_stats([36, "36", None, True]),
+            {"type": "mixed", "count": 3, "null": 1, "distinct": 3})
+        # Booleans are not numbers: no min/max/mean for them.
+        self.assertEqual(
+            csv_to_json.column_stats([True, False, True]),
+            {"type": "boolean", "count": 3, "null": 0, "distinct": 2})
+        # Nested values compare by content for distinctness.
+        self.assertEqual(
+            csv_to_json.column_stats([{"x": 1}, {"x": 1}, {"x": 2}]),
+            {"type": "object", "count": 3, "null": 0, "distinct": 2})
+
+    def test_stats_unit_empty(self):
+        self.assertEqual(csv_to_json.compute_stats([], ["a", "b"]), {
+            "rows": 0,
+            "columns": {
+                "a": {"type": "null", "count": 0, "null": 0, "distinct": 0},
+                "b": {"type": "null", "count": 0, "null": 0, "distinct": 0},
+            }})
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_stats_xlsx(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["name", "age"])
+        ws.append(["Ada", 36])
+        ws.append(["Grace", 28])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        stats = self._convert(path, "--stats")
+        self.assertEqual(stats["rows"], 2)
+        self.assertEqual(stats["columns"]["age"],
+                         {"type": "number", "count": 2, "null": 0,
+                          "distinct": 2, "min": 28, "max": 36,
+                          "mean": 32.0})
+
+
+class TestToCsvOverflowNumbers(unittest.TestCase):
+    """--to-csv used to accept JSON numbers that overflow float64
+    (1e999) — json.loads silently turns them into inf — and write
+    bare "inf" into the CSV, destroying the number (v1.10.0 fix).
+    The CSV -> JSON direction already keeps "1e999" a string for
+    exactly this reason, and the NaN/Infinity literals were already
+    rejected (v1.5.0); overflowing literals are the same hole."""
+
+    def _run(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "data.json"
+            path.write_text(text, encoding="utf-8")
+            return run_cli(str(path), "--to-csv")
+
+    def test_to_csv_rejects_positive_overflow(self):
+        code, out, err = self._run('[{"a": 1e999}]\n')
+        self.assertEqual(code, 1)
+        self.assertIn("invalid JSON", err)
+        self.assertIn("out of range", err)
+        self.assertEqual(out, "")
+
+    def test_to_csv_rejects_negative_overflow(self):
+        code, out, err = self._run('[{"a": -1e999}]\n')
+        self.assertEqual(code, 1)
+        self.assertIn("invalid JSON", err)
+        self.assertEqual(out, "")
+
+    def test_to_csv_rejects_overflow_in_nested_value(self):
+        # Nested values are written as compact JSON strings, so an
+        # overflow inside one would have become "Infinity" there.
+        code, out, err = self._run('[{"a": {"b": 1e400}}]\n')
+        self.assertEqual(code, 1)
+        self.assertIn("invalid JSON", err)
+        self.assertEqual(out, "")
+
+    def test_to_csv_finite_exponents_still_work(self):
+        code, out, err = self._run('[{"a": 1e3, "b": 1e-3}]\n')
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["a,b", "1000.0,0.001"])
+
+
 if __name__ == "__main__":
     unittest.main()

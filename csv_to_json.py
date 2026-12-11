@@ -7,7 +7,7 @@ Usage:
                             [--limit N] [--offset N] [--nested]
                             [--columns A,B] [--filter COL=VALUE ...]
                             [--rename OLD=NEW,...] [--sort-by COLUMN]
-                            [--group-by COLUMN]
+                            [--group-by COLUMN] [--stats]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...]
@@ -81,6 +81,18 @@ flat rows before grouping. An unknown column name is an error naming
 the available columns, like --columns. It applies to CSV and .xlsx
 input; it is not valid with --to-csv.
 
+--stats replaces the row output with a summary of the rows that
+would have been output: {"rows": N, "columns": {name: {...}}}, one
+entry per column (in output order) with its type ("string",
+"number", "boolean", "mixed", or "null" when every value is null),
+the count of non-null values, the count of null values, and the
+count of distinct non-null values; numeric columns also get min,
+max, and mean. It applies after --filter/--sort-by/--columns/
+--rename/--limit/--offset, so it summarises the filtered, selected,
+renamed window (column names are the output names), and it works
+for CSV and .xlsx input. It is not valid with --to-csv, --nested,
+or --group-by.
+
 Blank data rows — a completely empty line, a line holding only the
 delimiter (",,") or only whitespace — are skipped, not converted into
 an all-null object.
@@ -116,7 +128,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -401,6 +413,73 @@ def group_rows(rows: list[dict], column: str) -> dict:
     for row in rows:
         grouped.setdefault(_group_key(row.get(column)), []).append(row)
     return grouped
+
+
+def _json_type_name(value) -> str:
+    """One value's JSON type name for --stats.
+
+    Booleans are checked before numbers because in Python bool is a
+    subclass of int (True == 1), so without the check True would
+    count as a number.
+    """
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "null"
+
+
+def column_stats(values: list) -> dict:
+    """Summarise one column's values (--stats).
+
+    Returns {"type", "count", "null", "distinct"}: "type" is the
+    single JSON type of the non-null values, "mixed" when they differ,
+    or "null" when every value is null; "count" is the non-null
+    count, "null" the null count, "distinct" the number of distinct
+    non-null values (compared by JSON spelling, so 36 and "36" are
+    distinct, and nested values compare by content). A column whose
+    non-null values are all numbers also gets "min", "max", and
+    "mean" (mean is a float, even for all-int columns).
+    """
+    non_null = [v for v in values if v is not None]
+    types = {_json_type_name(v) for v in non_null}
+    if not non_null:
+        type_name = "null"
+    elif len(types) == 1:
+        type_name = next(iter(types))
+    else:
+        type_name = "mixed"
+    distinct = len({json.dumps(v, ensure_ascii=False, sort_keys=True)
+                    for v in non_null})
+    stats = {"type": type_name, "count": len(non_null),
+             "null": len(values) - len(non_null), "distinct": distinct}
+    if non_null and all(isinstance(v, (int, float))
+                        and not isinstance(v, bool) for v in non_null):
+        stats["min"] = min(non_null)
+        stats["max"] = max(non_null)
+        stats["mean"] = sum(non_null) / len(non_null)
+    return stats
+
+
+def compute_stats(rows: list[dict], columns: list[str]) -> dict:
+    """Summarise *rows* (--stats): row count plus one per-column
+    summary (see column_stats), in column order.
+
+    A row missing a column counts as null for it (JSON -> CSV rows
+    can have ragged keys; CSV/.xlsx rows always carry every header
+    column, and --columns guarantees the named columns exist).
+    """
+    return {
+        "rows": len(rows),
+        "columns": {c: column_stats([row.get(c) for row in rows])
+                    for c in columns},
+    }
 
 
 def read_csv(path: Path, delimiter: str | None, infer: bool,
@@ -698,6 +777,26 @@ def write_json(rows: list[dict] | dict, out: Path | None, indent: int) -> None:
         _write_text(out, text)
 
 
+def _parse_float(raw: str):
+    """Parse one JSON number literal, rejecting overflow to infinity.
+
+    ``json.loads`` silently turns a literal like ``1e999`` into
+    float('inf'); the CSV -> JSON direction already keeps "1e999" a
+    string for exactly this reason, and --to-csv used to write the
+    overflowed value out as bare "inf", destroying the number (and
+    breaking the round-trip: the cell reads back as the string
+    "inf"). Raising JSONDecodeError here makes read_json report it
+    like any other invalid input, the same way _reject_constant
+    handles the NaN/Infinity literals.
+    """
+    value = float(raw)
+    if not math.isfinite(value):
+        raise json.JSONDecodeError(
+            f"number {raw!r} is out of range (not a finite number)",
+            raw, 0)
+    return value
+
+
 def read_json(path: Path) -> list[dict]:
     """Read a JSON array of objects. Raises ConversionError."""
     try:
@@ -713,7 +812,8 @@ def read_json(path: Path) -> list[dict]:
     except OSError as exc:
         raise ConversionError(f"cannot read input file: {exc.strerror or exc}") from exc
     try:
-        data = json.loads(raw, parse_constant=_reject_constant)
+        data = json.loads(raw, parse_constant=_reject_constant,
+                          parse_float=_parse_float)
     except json.JSONDecodeError as exc:
         raise ConversionError(f"invalid JSON: {exc}") from exc
     if not isinstance(data, list):
@@ -875,6 +975,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "the available columns; not valid with --to-csv",
     )
     parser.add_argument(
+        "--stats", action="store_true",
+        help="CSV -> JSON: instead of the rows, emit a summary object "
+             "({\"rows\": N, \"columns\": {name: {type, count, null, "
+             "distinct, min, max, mean}}}); applies after --filter, "
+             "--sort-by, --columns, --rename, and --limit/--offset, "
+             "so it summarises the filtered, selected, renamed "
+             "window; not valid with --to-csv, --nested, or --group-by",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -898,6 +1007,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--nested only applies to CSV -> JSON, not --to-csv")
     if args.group_by is not None and args.to_csv:
         parser.error("--group-by only applies to CSV -> JSON, not --to-csv")
+    if args.stats and args.to_csv:
+        parser.error("--stats only applies to CSV -> JSON, not --to-csv")
+    if args.stats and args.nested:
+        parser.error("--stats cannot be combined with --nested "
+                     "(stats summarise flat rows, not nested objects)")
+    if args.stats and args.group_by is not None:
+        parser.error("--stats cannot be combined with --group-by "
+                     "(grouped output is already a summary by value)")
     if args.to_csv and args.no_infer:
         # --no-infer controls CSV cell type inference, which --to-csv
         # never does (its values already have JSON types); it used to
@@ -1078,7 +1195,24 @@ def main(argv: list[str] | None = None) -> int:
                 write_json(grouped, out_path, args.indent)
             else:
                 rows = apply_window(rows, args.offset, args.limit)
-                write_json(rows, out_path, args.indent)
+                if args.stats:
+                    # Summarise the rows that would have been output
+                    # (after --filter/--sort-by/--columns/--rename and
+                    # the --limit/--offset window), under their output
+                    # names. With no rows left and no --columns there
+                    # is nothing to name, so the columns map is empty;
+                    # with --columns the selected names are still
+                    # summarised (all counts zero).
+                    if rows:
+                        columns = list(rows[0].keys())
+                    elif args.columns is not None:
+                        columns = args.columns
+                    else:
+                        columns = []
+                    write_json(compute_stats(rows, columns),
+                               out_path, args.indent)
+                else:
+                    write_json(rows, out_path, args.indent)
     except ConversionError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
