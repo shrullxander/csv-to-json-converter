@@ -8,6 +8,7 @@ Usage:
                             [--columns A,B] [--filter COL=VALUE ...]
                             [--rename OLD=NEW,...] [--sort-by COLUMN]
                             [--group-by COLUMN] [--stats]
+                            [--fill-missing VALUE]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...]
@@ -81,6 +82,21 @@ flat rows before grouping. An unknown column name is an error naming
 the available columns, like --columns. It applies to CSV and .xlsx
 input; it is not valid with --to-csv.
 
+--fill-missing VALUE replaces every empty cell (null with inference
+on, "" with --no-infer; whitespace-only cells count as empty, like
+elsewhere) with VALUE, for CSV and .xlsx input. The fill value is
+treated like a cell: with inference on it is inferred the same way
+(--fill-missing 0 fills the number 0, --fill-missing true fills
+true, --fill-missing N/A fills the string "N/A"); with --no-infer it
+stays the literal string. An empty or whitespace-only VALUE is a
+usage error (it would fill emptiness with emptiness). Filling runs
+right after reading, before --filter/--sort-by/--group-by/
+--columns/--rename/--nested/--stats, so the filled value behaves
+exactly as if the source had contained it: --filter can match it,
+--group-by groups under it (not ""), and --stats counts it instead
+of a null. Blank rows are still skipped before filling, so an
+all-empty row is not resurrected. It is not valid with --to-csv.
+
 --stats replaces the row output with a summary of the rows that
 would have been output: {"rows": N, "columns": {name: {...}}}, one
 entry per column (in output order) with its type ("string",
@@ -128,7 +144,7 @@ import re
 import sys
 from pathlib import Path
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -331,6 +347,20 @@ def filter_rows(rows: list[dict],
                    for col, value in filters)]
 
 
+def fill_missing(rows: list[dict], value) -> list[dict]:
+    """Replace every empty cell with *value* (--fill-missing).
+
+    Empty means None (inference on) or "" (--no-infer); whitespace-
+    only cells were already normalised to one of those by the
+    readers. *value* is resolved by the caller (inferred like a cell
+    when inference is on, the literal string with --no-infer), so
+    this just substitutes. Non-empty cells — including 0 and False,
+    which are falsy but present — are untouched.
+    """
+    return [{k: (value if v is None or v == "" else v)
+             for k, v in row.items()} for row in rows]
+
+
 def _validate_sort_by(column: str, available: list[str]) -> None:
     """Reject a --sort-by name that is not a real column.
 
@@ -484,13 +514,19 @@ def compute_stats(rows: list[dict], columns: list[str]) -> dict:
 
 def read_csv(path: Path, delimiter: str | None, infer: bool,
              columns: list[str] | None = None,
-             filters: list[tuple[str, str]] | None = None) -> list[dict]:
+             filters: list[tuple[str, str]] | None = None,
+             sort_by: str | None = None,
+             group_by: str | None = None) -> list[dict]:
     """Read a CSV file into a list of dicts. Raises ConversionError.
 
     delimiter=None means auto-detect from the file's first lines.
     columns (from --columns) is validated against the header here, so
     an unknown name fails before any row is converted; filters (from
-    --filter) is validated the same way.
+    --filter) is validated the same way, as are sort_by/group_by —
+    validating those against the header (not the surviving rows)
+    means an unknown name errors even when --filter empties the
+    result, and a group column dropped by --columns is not falsely
+    reported unknown on an empty result.
     """
     try:
         handle = path.open("r", encoding="utf-8-sig", newline="")
@@ -535,6 +571,10 @@ def read_csv(path: Path, delimiter: str | None, infer: bool,
                 _validate_columns(columns, reader.fieldnames)
             if filters is not None:
                 _validate_filters(filters, reader.fieldnames)
+            if sort_by is not None:
+                _validate_sort_by(sort_by, reader.fieldnames)
+            if group_by is not None:
+                _validate_group_by(group_by, reader.fieldnames)
             rows: list[dict] = []
             for line_no, row in enumerate(reader, start=2):
                 if None in row:
@@ -613,7 +653,9 @@ def _xlsx_header_cell(value, column: int) -> str:
 
 def read_xlsx(path: Path, sheet: str | None, infer: bool,
               columns: list[str] | None = None,
-              filters: list[tuple[str, str]] | None = None) -> list[dict]:
+              filters: list[tuple[str, str]] | None = None,
+              sort_by: str | None = None,
+              group_by: str | None = None) -> list[dict]:
     """Read an .xlsx workbook into a list of dicts. Raises ConversionError.
 
     The active sheet is read, or *sheet* when named. Same row model as
@@ -623,8 +665,8 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
     native types (numbers, booleans, strings); dates/times become
     ISO-8601 strings, since JSON has no date type. Requires the
     optional openpyxl package. columns (from --columns) is validated
-    against the header here, like read_csv; filters (from --filter)
-    is validated the same way.
+    against the header here, like read_csv; filters (from --filter),
+    sort_by, and group_by are validated the same way.
     """
     try:
         import openpyxl
@@ -679,6 +721,10 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
         _validate_columns(columns, fieldnames)
     if filters is not None:
         _validate_filters(filters, fieldnames)
+    if sort_by is not None:
+        _validate_sort_by(sort_by, fieldnames)
+    if group_by is not None:
+        _validate_group_by(group_by, fieldnames)
     rows: list[dict] = []
     for line_no, values in enumerate(rows_iter, start=2):
         values = list(values)
@@ -984,6 +1030,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "window; not valid with --to-csv, --nested, or --group-by",
     )
     parser.add_argument(
+        "--fill-missing", metavar="VALUE", default=None,
+        help="CSV -> JSON: replace every empty cell (null, or \"\" "
+             "with --no-infer) with VALUE; VALUE is inferred like a "
+             "cell (--fill-missing 0 fills the number 0, "
+             "--fill-missing N/A fills the string \"N/A\"), or kept "
+             "as the literal string with --no-infer; runs right "
+             "after reading, before --filter/--sort-by/--group-by/"
+             "--columns/--rename/--nested/--stats, so the filled "
+             "value behaves as if the source had contained it; "
+             "not valid with --to-csv",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -1012,6 +1070,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.stats and args.nested:
         parser.error("--stats cannot be combined with --nested "
                      "(stats summarise flat rows, not nested objects)")
+    if args.fill_missing is not None and args.to_csv:
+        parser.error("--fill-missing only applies to CSV -> JSON, "
+                     "not --to-csv")
+    if args.fill_missing is not None and args.fill_missing.strip() == "":
+        parser.error("--fill-missing VALUE must not be empty or "
+                     "whitespace-only (it would fill empty cells "
+                     "with emptiness)")
     if args.stats and args.group_by is not None:
         parser.error("--stats cannot be combined with --group-by "
                      "(grouped output is already a summary by value)")
@@ -1131,12 +1196,25 @@ def main(argv: list[str] | None = None) -> int:
                 rows = read_xlsx(in_path, args.sheet,
                                  infer=not args.no_infer,
                                  columns=args.columns,
-                                 filters=args.filters)
+                                 filters=args.filters,
+                                 sort_by=args.sort_by,
+                                 group_by=args.group_by)
             else:
                 rows = read_csv(in_path, args.delimiter,
                                 infer=not args.no_infer,
                                 columns=args.columns,
-                                filters=args.filters)
+                                filters=args.filters,
+                                sort_by=args.sort_by,
+                                group_by=args.group_by)
+            if args.fill_missing is not None:
+                # Filling runs first, right after reading: the fill
+                # value is inferred like a cell (or kept literal
+                # with --no-infer) and then behaves as if the
+                # source had contained it for --filter, --sort-by,
+                # --group-by, --columns, --nested, and --stats.
+                fill = (args.fill_missing if args.no_infer
+                        else infer_value(args.fill_missing))
+                rows = fill_missing(rows, fill)
             if args.filters is not None:
                 # Filtering applies to the flat rows, before --columns
                 # drops columns and before --nested nests them.
@@ -1145,9 +1223,9 @@ def main(argv: list[str] | None = None) -> int:
                 # Sorting applies to the flat rows, after --filter and
                 # before --columns/--rename/--nested — so a sort column
                 # need not be output, and the names are the flat
-                # headers. With no rows left there is nothing to
-                # validate against, so the sort is a no-op (same rule
-                # as --rename on an empty result).
+                # headers. The name was already validated against
+                # the header in the reader, so an unknown column
+                # errors even when --filter emptied the result.
                 if rows:
                     _validate_sort_by(args.sort_by, list(rows[0].keys()))
                 rows = sort_rows(rows, args.sort_by)
@@ -1160,14 +1238,14 @@ def main(argv: list[str] | None = None) -> int:
                 # The --limit/--offset window counts flat rows, so it
                 # runs here, before grouping; the keys are captured
                 # now because --columns/--rename may drop or rename
-                # the group column afterwards. With no rows left and
-                # no --columns there is nothing to validate against,
-                # so the grouping is a no-op (same rule as
-                # --sort-by/--rename on an empty result).
+                # the group column afterwards. The name was already
+                # validated against the header in the reader, so an
+                # empty result (e.g. --filter matched nothing) groups
+                # to {} even when --columns drops the group column —
+                # validating against --columns here used to falsely
+                # report that column as unknown.
                 if rows:
                     _validate_group_by(args.group_by, list(rows[0].keys()))
-                elif args.columns is not None:
-                    _validate_group_by(args.group_by, args.columns)
                 rows = apply_window(rows, args.offset, args.limit)
                 group_keys = [_group_key(row.get(args.group_by))
                               for row in rows]
@@ -1206,7 +1284,13 @@ def main(argv: list[str] | None = None) -> int:
                     if rows:
                         columns = list(rows[0].keys())
                     elif args.columns is not None:
-                        columns = args.columns
+                        # --rename already validated against
+                        # --columns above; apply it here too, or an
+                        # empty result summarised the pre-rename
+                        # names while a non-empty one used the new.
+                        rename = dict(args.rename or [])
+                        columns = [rename.get(c, c)
+                                   for c in args.columns]
                     else:
                         columns = []
                     write_json(compute_stats(rows, columns),

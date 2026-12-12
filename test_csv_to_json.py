@@ -1399,5 +1399,186 @@ class TestToCsvOverflowNumbers(unittest.TestCase):
         self.assertEqual(out.splitlines(), ["a,b", "1000.0,0.001"])
 
 
+class FillMissingTests(unittest.TestCase):
+    """--fill-missing VALUE (v1.11.0): fill empty cells with a default."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text(
+            "name,age,note\nAda,36,\nGrace,,hi\nBob,0,false\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def test_fills_empty_with_string(self):
+        rows = self._convert(self.csv, "--fill-missing", "N/A")
+        self.assertEqual(rows[0]["note"], "N/A")
+        self.assertEqual(rows[1]["age"], "N/A")
+        # Present-but-falsy values are not empty: 0 and false stay.
+        self.assertEqual(rows[2], {"name": "Bob", "age": 0,
+                                   "note": False})
+
+    def test_fill_value_is_inferred_like_a_cell(self):
+        rows = self._convert(self.csv, "--fill-missing", "0")
+        self.assertEqual(rows[0]["note"], 0)
+        self.assertEqual(rows[1]["age"], 0)
+        rows = self._convert(self.csv, "--fill-missing", "true")
+        self.assertIs(rows[0]["note"], True)
+        # Not a strict number, so it stays a string like a cell would.
+        rows = self._convert(self.csv, "--fill-missing", "nan")
+        self.assertEqual(rows[0]["note"], "nan")
+
+    def test_fill_no_infer_keeps_literal_string(self):
+        rows = self._convert(self.csv, "--fill-missing", "0",
+                             "--no-infer")
+        self.assertEqual(rows[0], {"name": "Ada", "age": "36",
+                                   "note": "0"})
+        self.assertEqual(rows[1]["age"], "0")
+
+    def test_whitespace_only_cell_filled_and_blank_row_not_revived(self):
+        path = self.dir / "ws.csv"
+        path.write_text("a,b\n ,2\n,\n3,\n", encoding="utf-8")
+        self.assertEqual(self._convert(path, "--fill-missing", "x"),
+                         [{"a": "x", "b": 2}, {"a": 3, "b": "x"}])
+
+    def test_composes_with_filter(self):
+        # Filling runs before --filter, so the filled value matches
+        # and the empty spelling no longer does.
+        rows = self._convert(self.csv, "--fill-missing", "N/A",
+                             "--filter", "note=N/A")
+        self.assertEqual([r["name"] for r in rows], ["Ada"])
+        rows = self._convert(self.csv, "--fill-missing", "N/A",
+                             "--filter", "note=")
+        self.assertEqual(rows, [])
+
+    def test_composes_with_columns_and_nested(self):
+        path = self.dir / "nested.csv"
+        path.write_text("user.name,user.age,city\nAda,,Paris\n",
+                        encoding="utf-8")
+        rows = self._convert(path, "--fill-missing", "0",
+                             "--columns", "user.age,city", "--nested")
+        self.assertEqual(rows, [{"user": {"age": 0}, "city": "Paris"}])
+
+    def test_composes_with_group_by(self):
+        # Filled rows group under the fill value, not "".
+        grouped = self._convert(self.csv, "--fill-missing", "none",
+                                "--group-by", "note",
+                                "--columns", "name")
+        self.assertEqual(grouped, {"none": [{"name": "Ada"}],
+                                   "hi": [{"name": "Grace"}],
+                                   "false": [{"name": "Bob"}]})
+
+    def test_composes_with_stats(self):
+        # The fill counts as a value: no nulls, and a numeric fill
+        # joins min/max/mean.
+        stats = self._convert(self.csv, "--fill-missing", "0",
+                              "--stats", "--columns", "age")
+        self.assertEqual(stats["columns"]["age"],
+                         {"type": "number", "count": 3, "null": 0,
+                          "distinct": 2, "min": 0, "max": 36,
+                          "mean": 12.0})
+
+    def test_composes_with_sort_by(self):
+        # Filled age (0) sorts as a number, not null-first-by-type:
+        # Grace (filled 0) ties Bob (real 0), input order kept.
+        rows = self._convert(self.csv, "--fill-missing", "0",
+                             "--sort-by", "age", "--columns", "name")
+        self.assertEqual([r["name"] for r in rows],
+                         ["Grace", "Bob", "Ada"])
+
+    def test_empty_fill_value_rejected(self):
+        for value in ("", "   "):
+            code, _, err = run_cli(str(self.csv), "--fill-missing",
+                                   value)
+            self.assertEqual(code, 2)
+            self.assertIn("--fill-missing VALUE must not be empty", err)
+
+    def test_fill_missing_with_to_csv_rejected(self):
+        jf = self.dir / "data.json"
+        jf.write_text('[{"a": null}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(jf), "--to-csv",
+                               "--fill-missing", "0")
+        self.assertEqual(code, 2)
+        self.assertIn("--fill-missing only applies to CSV -> JSON", err)
+
+    def test_fill_unit(self):
+        rows = [{"a": None, "b": "", "c": 0, "d": False, "e": "x"}]
+        self.assertEqual(csv_to_json.fill_missing(rows, "F"),
+                         [{"a": "F", "b": "F", "c": 0, "d": False,
+                           "e": "x"}])
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_fill_missing_xlsx(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["name", "age", "note"])
+        ws.append(["Ada", 36, None])
+        ws.append(["Grace", None, "  "])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        rows = self._convert(path, "--fill-missing", "0")
+        self.assertEqual(rows, [{"name": "Ada", "age": 36, "note": 0},
+                                {"name": "Grace", "age": 0, "note": 0}])
+
+
+class EmptyResultValidationTests(unittest.TestCase):
+    """v1.11.0 fixes: validation on an empty (--filter-emptied) result.
+
+    --group-by validated against --columns when no rows survived, so
+    grouping by a column dropped from the output falsely errored as
+    unknown; --sort-by was not validated at all on an empty result,
+    so a typo silently produced []. Both names are now validated
+    against the header in the reader. --stats on an empty result
+    also summarised pre-rename column names.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text("name,age,city\nAda,36,Paris\n",
+                            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_group_by_dropped_column_empty_result_is_empty_object(self):
+        code, out, err = run_cli(str(self.csv), "--group-by", "city",
+                                 "--columns", "name",
+                                 "--filter", "name=Nobody")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), {})
+
+    def test_group_by_unknown_column_empty_result_still_errors(self):
+        code, _, err = run_cli(str(self.csv), "--group-by", "zz",
+                               "--filter", "name=Nobody")
+        self.assertEqual(code, 1)
+        self.assertIn("--group-by names unknown column: zz", err)
+        self.assertIn("available columns: name, age, city", err)
+
+    def test_sort_by_unknown_column_empty_result_errors(self):
+        code, _, err = run_cli(str(self.csv), "--sort-by", "zz",
+                               "--filter", "name=Nobody")
+        self.assertEqual(code, 1)
+        self.assertIn("--sort-by names unknown column: zz", err)
+
+    def test_stats_empty_result_uses_renamed_columns(self):
+        code, out, err = run_cli(str(self.csv), "--stats",
+                                 "--filter", "name=Nobody",
+                                 "--columns", "age,name",
+                                 "--rename", "age=years")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(list(json.loads(out)["columns"]),
+                         ["years", "name"])
+
+
 if __name__ == "__main__":
     unittest.main()

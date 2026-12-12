@@ -4,13 +4,20 @@ A small command-line tool that converts CSV to JSON and JSON back to
 CSV, with sensible type inference. It also reads Excel `.xlsx` files
 (needs the optional `openpyxl` package).
 
-## What's new in 1.10.0
+## What's new in 1.11.0
 
-- `--stats`: summarise a CSV/`.xlsx` file instead of converting it —
-  row count plus, per column, its type, non-null/null counts,
-  distinct count, and min/max/mean for numeric columns.
-- `--to-csv` now rejects JSON numbers that overflow float64 (`1e999`):
-  they used to be written out as bare `inf`, destroying the value.
+- `--fill-missing VALUE`: replace every empty cell with a default
+  (CSV and `.xlsx`). The value is inferred like a cell —
+  `--fill-missing 0` fills the number `0`, `--fill-missing N/A` the
+  string `"N/A"` — or kept literal with `--no-infer`. It runs before
+  `--filter`/`--group-by`/`--columns`/`--nested`/`--stats`, so the
+  filled value behaves as if the source had contained it.
+- Empty-result validation fixes: `--group-by` on a column dropped by
+  `--columns` no longer falsely errors as unknown when `--filter`
+  matches nothing (it now yields `{}`), an unknown `--sort-by`
+  column errors even on an empty result instead of silently
+  producing `[]`, and `--stats` on an empty result uses the
+  `--rename`d column names.
 
 ## Install
 
@@ -169,6 +176,29 @@ renamed window, under the output column names — and takes `--indent`
 and `--out` like normal output. It is not valid with `--to-csv`,
 `--nested`, or `--group-by`.
 
+Fill empty cells with a default value:
+
+```bash
+python csv_to_json.py data.csv --fill-missing N/A
+python csv_to_json.py data.csv --fill-missing 0 --stats
+python csv_to_json.py data.xlsx --fill-missing unknown
+```
+
+`--fill-missing VALUE` replaces every empty cell (`null`, or `""` with
+`--no-infer`; whitespace-only cells count as empty) in CSV and
+`.xlsx` input. The fill value is treated like a cell: with inference
+on it is inferred the same way (`0` → the number `0`, `true` → `true`,
+`N/A` → the string `"N/A"`), and with `--no-infer` it stays the
+literal string. An empty or whitespace-only `VALUE` is a usage error.
+Filling runs right after reading, before `--filter`, `--sort-by`,
+`--group-by`, `--columns`, `--rename`, `--nested`, and `--stats` — so
+`--filter note=N/A` matches filled cells, `--group-by` groups them
+under `N/A` rather than `""`, and `--stats` counts the fill instead
+of a null. Blank rows are still skipped before filling, so an
+all-empty row is not resurrected, and present-but-falsy values (`0`,
+`false`) are untouched. `--fill-missing` is CSV → JSON only; with
+`--to-csv` it is a usage error.
+
 ### Nested JSON output (`--nested`)
 
 Dot-notation headers become nested objects — handy for config-like CSVs:
@@ -293,6 +323,7 @@ diff data.csv back.csv   # identical for plain values
 | `--rename OLD=NEW,...` | Rename columns in the output (`--rename name=full_name,age=years`). Applies after `--filter`/`--columns` (which use the original names) and before `--nested`; in `--to-csv` mode the new names become the CSV header. Renaming to an existing name, or two columns to the same name, is an error. |
 | `--sort-by COLUMN` | Sort rows by this column before output (ascending, stable; numbers sort numerically, strings as text; null sorts first). Runs after `--filter` and before `--columns`/`--rename`/`--limit`/`--offset`. |
 | `--group-by COLUMN` | Group the output rows by this column: emit a JSON object mapping each distinct value to its rows (keys in first-seen order; empty/missing values group under `""`). Runs after `--filter`/`--sort-by` and before `--columns`/`--rename`/`--nested`; the `--limit`/`--offset` window counts flat rows before grouping. CSV → JSON only. |
+| `--fill-missing VALUE` | CSV → JSON: replace every empty cell with `VALUE`, inferred like a cell (`0` → number, `N/A` → string; literal with `--no-infer`). Runs before `--filter`/`--sort-by`/`--group-by`/`--columns`/`--rename`/`--nested`/`--stats`. Not valid with `--to-csv`. |
 | `--stats` | CSV → JSON: emit a row/column summary instead of the rows (row count; per column: type, non-null/null counts, distinct count, and min/max/mean for numeric columns). Applies after `--filter`/`--sort-by`/`--columns`/`--rename`/`--limit`/`--offset`, under the output column names. Not valid with `--to-csv`, `--nested`, or `--group-by`. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
