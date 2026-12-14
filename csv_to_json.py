@@ -6,15 +6,16 @@ Usage:
                             [--delimiter C] [--no-infer]
                             [--limit N] [--offset N] [--nested]
                             [--columns A,B] [--filter COL=VALUE ...]
-                            [--rename OLD=NEW,...] [--sort-by COLUMN]
+                            [--rename OLD=NEW,... ...] [--sort-by COLUMN]
                             [--group-by COLUMN] [--stats]
-                            [--fill-missing VALUE]
+                            [--fill-missing VALUE] [--dedupe]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...]
     python csv_to_json.py input.json --to-csv [--out output.csv]
                             [--delimiter C] [--limit N] [--offset N]
                             [--filter COL=VALUE ...] [--sort-by COLUMN]
+                            [--dedupe]
 
 CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
 the file when --delimiter is omitted; --delimiter overrides the guess.
@@ -48,8 +49,12 @@ for --to-csv); an unknown name is an error naming the available
 columns. With --nested, names refer to the flat header before nesting.
 Column names containing a comma cannot be selected this way.
 
---rename OLD=NEW,... renames columns in the output (repeatable names
-are comma-separated; a NEW name may itself contain "="). It applies
+--rename OLD=NEW,... renames columns in the output (names are
+comma-separated, and the flag itself is repeatable — every occurrence
+accumulates, so --rename name=full_name --rename age=years is the same
+as --rename name=full_name,age=years; renaming one column twice,
+within one flag or across repeats, is a usage error; a NEW name may
+itself contain "="). It applies
 after --filter and --columns — so filters and column selection still
 use the original names — and before --nested, so a renamed key is
 nested like any other header. Renaming to a name that already exists
@@ -78,7 +83,7 @@ like --filter comparison (numbers by plain spelling, booleans as
 after --filter/--sort-by and before --columns/--rename/--nested, so
 the name is the original column (like --filter/--sort-by) and the
 group column need not be output. The --limit/--offset window counts
-flat rows before grouping. An unknown column name is an error naming
+flat rows before grouping (after --dedupe, when it is on). An unknown column name is an error naming
 the available columns, like --columns. It applies to CSV and .xlsx
 input; it is not valid with --to-csv.
 
@@ -91,11 +96,29 @@ true, --fill-missing N/A fills the string "N/A"); with --no-infer it
 stays the literal string. An empty or whitespace-only VALUE is a
 usage error (it would fill emptiness with emptiness). Filling runs
 right after reading, before --filter/--sort-by/--group-by/
---columns/--rename/--nested/--stats, so the filled value behaves
+--columns/--rename/--dedupe/--nested/--stats, so the filled value
+behaves
 exactly as if the source had contained it: --filter can match it,
 --group-by groups under it (not ""), and --stats counts it instead
 of a null. Blank rows are still skipped before filling, so an
 all-empty row is not resurrected. It is not valid with --to-csv.
+
+--dedupe drops exact duplicate rows, keeping the first occurrence
+and the order of the rest. It works for CSV, .xlsx, and --to-csv
+input. "Exact" is type-sensitive: 1, 1.0, true, and "1" are four
+different cell values, and null differs from "". The pipeline order
+is: --fill-missing, then --filter, then --sort-by, then
+--columns/--rename, then --dedupe, then the --limit/--offset window,
+then --nested/--group-by assembly (and --stats summarises the
+deduped window). So dedupe sees the rows as they will be output —
+two rows that differ only in a column dropped by --columns count
+as duplicates — and the window counts deduped rows, not raw ones.
+With --group-by, a row's group value is part of its identity, so
+identical output rows in different groups are both kept, while a
+duplicate inside one group is dropped. The number of rows removed
+is reported on stderr ("note: --dedupe removed N duplicate
+row(s)"), never on stdout, so the JSON/CSV output stays clean;
+with --stats the summary also gains a "deduped": N field.
 
 --stats replaces the row output with a summary of the rows that
 would have been output: {"rows": N, "columns": {name: {...}}}, one
@@ -104,8 +127,10 @@ entry per column (in output order) with its type ("string",
 the count of non-null values, the count of null values, and the
 count of distinct non-null values; numeric columns also get min,
 max, and mean. It applies after --filter/--sort-by/--columns/
---rename/--limit/--offset, so it summarises the filtered, selected,
-renamed window (column names are the output names), and it works
+--rename/--dedupe/--limit/--offset, so it summarises the filtered,
+selected, renamed, deduped window (column names are the output
+names; with --dedupe the summary gains a "deduped" count), and it
+works
 for CSV and .xlsx input. It is not valid with --to-csv, --nested,
 or --group-by.
 
@@ -142,9 +167,10 @@ import json
 import math
 import re
 import sys
+from fractions import Fraction
 from pathlib import Path
 
-__version__ = "1.11.0"
+__version__ = "1.13.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -445,6 +471,47 @@ def group_rows(rows: list[dict], column: str) -> dict:
     return grouped
 
 
+def dedupe_rows(rows: list[dict],
+                group_keys: list[str] | None = None):
+    """Drop exact duplicate rows, keeping first occurrences (--dedupe).
+
+    Returns ``(kept_rows, kept_group_keys, removed_count)``;
+    *kept_group_keys* is None when *group_keys* is None. A row's
+    identity is its compact JSON spelling with sorted keys, which
+    is type-sensitive — 1, 1.0, True, and "1" all spell differently,
+    as do None and "" — and compares nested values by content. With
+    --group-by the caller passes the parallel *group_keys* and the
+    group value joins the identity: identical output rows belonging
+    to different groups (possible when --columns drops the group
+    column) are not duplicates of each other, while a repeat inside
+    one group is. First occurrences keep their position, so the
+    surviving order is the input (or --sort-by) order.
+    """
+    seen: set = set()
+    kept: list[dict] = []
+    kept_keys: list[str] | None = [] if group_keys is not None else None
+    for i, row in enumerate(rows):
+        identity = json.dumps(row, ensure_ascii=False, sort_keys=True,
+                              separators=(",", ":"))
+        if group_keys is not None:
+            identity = (group_keys[i], identity)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        kept.append(row)
+        if kept_keys is not None:
+            kept_keys.append(group_keys[i])
+    return kept, kept_keys, len(rows) - len(kept)
+
+
+def _report_dedupe(removed: int) -> None:
+    """Report --dedupe's removed count on stderr, never stdout, so
+    the JSON/CSV output stays machine-readable. Always reported
+    (even 0) so a script can tell dedupe actually ran."""
+    print(f"note: --dedupe removed {removed} duplicate row(s)",
+          file=sys.stderr)
+
+
 def _json_type_name(value) -> str:
     """One value's JSON type name for --stats.
 
@@ -465,6 +532,39 @@ def _json_type_name(value) -> str:
     return "null"
 
 
+def _column_mean(values: list):
+    """Mean of a numeric column's values, overflow-safe (v1.13.0 fix).
+
+    The plain ``sum(values) / len(values)`` overflowed two ways:
+    floats near the float64 ceiling summed to inf, so --stats
+    emitted bare ``Infinity`` — not valid JSON — for a column like
+    [1e308, 1e308] whose mean is a perfectly finite 1e308; and
+    huge ints (a 400-digit CSV cell infers to an int) raised an
+    uncaught OverflowError converting the quotient to float. The
+    plain computation is kept when it yields a finite float (so
+    ordinary means are bit-for-bit what they were); otherwise the
+    mean is computed exactly with Fraction and converted back —
+    an exact integer mean beyond float range stays an int, and a
+    non-integer mean beyond float range rounds to the nearest int
+    (its fractional part is far below float resolution there).
+    """
+    try:
+        mean = sum(values) / len(values)
+    except OverflowError:
+        mean = None
+    if mean is not None and math.isfinite(mean):
+        return mean
+    exact = sum(Fraction(v) for v in values) / len(values)
+    try:
+        return float(exact)
+    except OverflowError:
+        # Beyond float range entirely: an exact integer mean stays
+        # that int; a fractional one rounds to the nearest int.
+        if exact.denominator == 1:
+            return exact.numerator
+        return round(exact)
+
+
 def column_stats(values: list) -> dict:
     """Summarise one column's values (--stats).
 
@@ -475,7 +575,9 @@ def column_stats(values: list) -> dict:
     non-null values (compared by JSON spelling, so 36 and "36" are
     distinct, and nested values compare by content). A column whose
     non-null values are all numbers also gets "min", "max", and
-    "mean" (mean is a float, even for all-int columns).
+    "mean" (mean is a float, even for all-int columns — except when
+    the exact mean is beyond float range, where it stays an int;
+    see _column_mean).
     """
     non_null = [v for v in values if v is not None]
     types = {_json_type_name(v) for v in non_null}
@@ -493,30 +595,36 @@ def column_stats(values: list) -> dict:
                         and not isinstance(v, bool) for v in non_null):
         stats["min"] = min(non_null)
         stats["max"] = max(non_null)
-        stats["mean"] = sum(non_null) / len(non_null)
+        stats["mean"] = _column_mean(non_null)
     return stats
 
 
-def compute_stats(rows: list[dict], columns: list[str]) -> dict:
+def compute_stats(rows: list[dict], columns: list[str],
+                  deduped: int | None = None) -> dict:
     """Summarise *rows* (--stats): row count plus one per-column
     summary (see column_stats), in column order.
 
     A row missing a column counts as null for it (JSON -> CSV rows
     can have ragged keys; CSV/.xlsx rows always carry every header
-    column, and --columns guarantees the named columns exist).
+    column, and --columns guarantees the named columns exist). When
+    *deduped* is given (--dedupe was on), the summary gains a
+    "deduped" field with the number of duplicate rows removed, so
+    the count is in the JSON as well as on stderr.
     """
-    return {
-        "rows": len(rows),
-        "columns": {c: column_stats([row.get(c) for row in rows])
-                    for c in columns},
-    }
+    stats: dict = {"rows": len(rows)}
+    if deduped is not None:
+        stats["deduped"] = deduped
+    stats["columns"] = {c: column_stats([row.get(c) for row in rows])
+                        for c in columns}
+    return stats
 
 
 def read_csv(path: Path, delimiter: str | None, infer: bool,
              columns: list[str] | None = None,
              filters: list[tuple[str, str]] | None = None,
              sort_by: str | None = None,
-             group_by: str | None = None) -> list[dict]:
+             group_by: str | None = None,
+             rename: list[tuple[str, str]] | None = None) -> list[dict]:
     """Read a CSV file into a list of dicts. Raises ConversionError.
 
     delimiter=None means auto-detect from the file's first lines.
@@ -526,7 +634,12 @@ def read_csv(path: Path, delimiter: str | None, infer: bool,
     validating those against the header (not the surviving rows)
     means an unknown name errors even when --filter empties the
     result, and a group column dropped by --columns is not falsely
-    reported unknown on an empty result.
+    reported unknown on an empty result. rename (from --rename) is
+    validated the same way, against the columns that will actually be
+    output (--columns when given, else the header): it used to be
+    validated only against surviving rows, so an unknown rename on a
+    --filter-emptied or header-only file was silently ignored and the
+    tool printed [] with exit 0 (v1.12.0 fix).
     """
     try:
         handle = path.open("r", encoding="utf-8-sig", newline="")
@@ -575,6 +688,10 @@ def read_csv(path: Path, delimiter: str | None, infer: bool,
                 _validate_sort_by(sort_by, reader.fieldnames)
             if group_by is not None:
                 _validate_group_by(group_by, reader.fieldnames)
+            if rename is not None:
+                validate_rename(
+                    rename,
+                    columns if columns is not None else reader.fieldnames)
             rows: list[dict] = []
             for line_no, row in enumerate(reader, start=2):
                 if None in row:
@@ -655,7 +772,8 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
               columns: list[str] | None = None,
               filters: list[tuple[str, str]] | None = None,
               sort_by: str | None = None,
-              group_by: str | None = None) -> list[dict]:
+              group_by: str | None = None,
+              rename: list[tuple[str, str]] | None = None) -> list[dict]:
     """Read an .xlsx workbook into a list of dicts. Raises ConversionError.
 
     The active sheet is read, or *sheet* when named. Same row model as
@@ -666,7 +784,9 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
     ISO-8601 strings, since JSON has no date type. Requires the
     optional openpyxl package. columns (from --columns) is validated
     against the header here, like read_csv; filters (from --filter),
-    sort_by, and group_by are validated the same way.
+    sort_by, group_by, and rename (against the output columns) are
+    validated the same way, so an unknown name errors even when no
+    rows survive.
     """
     try:
         import openpyxl
@@ -725,6 +845,9 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
         _validate_sort_by(sort_by, fieldnames)
     if group_by is not None:
         _validate_group_by(group_by, fieldnames)
+    if rename is not None:
+        validate_rename(
+            rename, columns if columns is not None else fieldnames)
     rows: list[dict] = []
     for line_no, values in enumerate(rows_iter, start=2):
         values = list(values)
@@ -991,12 +1114,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "to the flat header before nesting",
     )
     parser.add_argument(
-        "--rename", metavar="OLD=NEW,...", default=None,
+        "--rename", metavar="OLD=NEW,...", action="append", default=None,
         help="rename columns in the output: OLD=NEW pairs, comma-"
              "separated (e.g. --rename name=full_name,age=years); "
-             "applies after --filter/--columns (which use the original "
-             "names) and before --nested; renaming to an existing "
-             "name, or to the same name twice, is an error",
+             "repeatable, every occurrence accumulates (so --rename "
+             "name=full_name --rename age=years is the same); "
+             "renaming one column twice is an error; applies after "
+             "--filter/--columns (which use the original names) and "
+             "before --nested; renaming to an existing name, or to "
+             "the same name twice, is an error",
     )
     parser.add_argument(
         "--sort-by", metavar="COLUMN", default=None,
@@ -1040,6 +1166,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "--columns/--rename/--nested/--stats, so the filled "
              "value behaves as if the source had contained it; "
              "not valid with --to-csv",
+    )
+    parser.add_argument(
+        "--dedupe", action="store_true",
+        help="drop exact duplicate rows, keeping the first "
+             "occurrence and the order of the rest (type-sensitive: "
+             "1, 1.0, true and \"1\" are different values); works "
+             "for CSV, .xlsx, and --to-csv; runs after --fill-missing, "
+             "--filter, --sort-by and --columns/--rename (so rows "
+             "differing only in a dropped column count as "
+             "duplicates) and before --limit/--offset, --nested, "
+             "--group-by assembly and --stats; with --group-by the "
+             "group value is part of a row's identity; the removed "
+             "count is reported on stderr (and as a \"deduped\" "
+             "field with --stats), never on stdout",
     )
     parser.add_argument(
         "--sheet", metavar="NAME", default=None,
@@ -1115,8 +1255,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     else:
         args.filters = None
     if args.rename is not None:
+        # --rename is repeatable: each occurrence holds comma-separated
+        # OLD=NEW pairs and all of them accumulate into one mapping
+        # (a second --rename used to silently replace the first).
         mapping: list[tuple[str, str]] = []
-        for spec in args.rename.split(","):
+        for spec in (pair for occurrence in args.rename
+                     for pair in occurrence.split(",")):
             if "=" not in spec:
                 parser.error("--rename needs OLD=NEW "
                              f"(got {spec!r})")
@@ -1126,7 +1270,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 parser.error("--rename needs non-empty OLD and NEW names "
                              f"(got {spec!r})")
             mapping.append((old, new))
-        # One old name renamed twice is ambiguous; keep the first.
+        # One old name renamed twice is ambiguous — within one flag or
+        # across repeats — so it is an error, never first/last-wins.
         if len({old for old, _ in mapping}) != len(mapping):
             dupes = sorted({old for old, _ in mapping
                             if [o for o, _ in mapping].count(old) > 1})
@@ -1188,6 +1333,12 @@ def main(argv: list[str] | None = None) -> int:
                 if fieldnames is not None:
                     rename = dict(args.rename)
                     fieldnames = [rename.get(c, c) for c in fieldnames]
+            if args.dedupe:
+                # Dedupe sees the output shape (after --filter,
+                # --sort-by, --columns, --rename) and runs before
+                # the window, so --limit counts deduped rows.
+                rows, _, removed = dedupe_rows(rows)
+                _report_dedupe(removed)
             rows = apply_window(rows, args.offset, args.limit)
             write_csv(rows, out_path, args.delimiter or ",",
                       fieldnames=fieldnames)
@@ -1198,14 +1349,16 @@ def main(argv: list[str] | None = None) -> int:
                                  columns=args.columns,
                                  filters=args.filters,
                                  sort_by=args.sort_by,
-                                 group_by=args.group_by)
+                                 group_by=args.group_by,
+                                 rename=args.rename)
             else:
                 rows = read_csv(in_path, args.delimiter,
                                 infer=not args.no_infer,
                                 columns=args.columns,
                                 filters=args.filters,
                                 sort_by=args.sort_by,
-                                group_by=args.group_by)
+                                group_by=args.group_by,
+                                rename=args.rename)
             if args.fill_missing is not None:
                 # Filling runs first, right after reading: the fill
                 # value is inferred like a cell (or kept literal
@@ -1235,18 +1388,18 @@ def main(argv: list[str] | None = None) -> int:
                 # and --sort-by and before --columns/--rename/--nested
                 # — so the name is the flat header (like --filter and
                 # --sort-by) and the group column need not be output.
-                # The --limit/--offset window counts flat rows, so it
-                # runs here, before grouping; the keys are captured
-                # now because --columns/--rename may drop or rename
-                # the group column afterwards. The name was already
-                # validated against the header in the reader, so an
-                # empty result (e.g. --filter matched nothing) groups
-                # to {} even when --columns drops the group column —
-                # validating against --columns here used to falsely
-                # report that column as unknown.
+                # The keys are captured now because --columns/--rename
+                # may drop or rename the group column afterwards; the
+                # --limit/--offset window counts flat rows before
+                # grouping and runs below, after --dedupe, so it
+                # counts deduped rows. The name was already validated
+                # against the header in the reader, so an empty result
+                # (e.g. --filter matched nothing) groups to {} even
+                # when --columns drops the group column — validating
+                # against --columns here used to falsely report that
+                # column as unknown.
                 if rows:
                     _validate_group_by(args.group_by, list(rows[0].keys()))
-                rows = apply_window(rows, args.offset, args.limit)
                 group_keys = [_group_key(row.get(args.group_by))
                               for row in rows]
             if args.columns is not None:
@@ -1257,13 +1410,31 @@ def main(argv: list[str] | None = None) -> int:
                 # Renaming applies to the flat rows, after --filter and
                 # --columns (which use the original names) and before
                 # --nested (so a renamed key nests like any header).
-                # With no rows left and no --columns there is nothing
-                # to validate against, so the rename is a no-op.
+                # The mapping was already validated against the header
+                # (or --columns) in the reader, so an unknown name
+                # errors even when no rows survive; the checks here
+                # re-validate against the surviving shape.
                 if rows:
                     validate_rename(args.rename, list(rows[0].keys()))
                 elif args.columns is not None:
                     validate_rename(args.rename, args.columns)
                 rows = rename_rows(rows, args.rename)
+            deduped = 0
+            if args.dedupe:
+                # Dedupe sees the output shape: after --fill-missing,
+                # --filter, --sort-by, --columns, and --rename, so
+                # rows differing only in a dropped column count as
+                # duplicates; before the window, --nested, grouping,
+                # and --stats, so all of those see deduped rows. The
+                # group keys ride along: a row's group value is part
+                # of its identity (see dedupe_rows).
+                rows, group_keys, deduped = dedupe_rows(rows, group_keys)
+                _report_dedupe(deduped)
+            rows = apply_window(rows, args.offset, args.limit)
+            if group_keys is not None:
+                end = (None if args.limit is None
+                       else args.offset + args.limit)
+                group_keys = group_keys[args.offset:end]
             if args.nested:
                 rows = nest_rows(rows)
             if group_keys is not None:
@@ -1272,7 +1443,6 @@ def main(argv: list[str] | None = None) -> int:
                     grouped.setdefault(key, []).append(row)
                 write_json(grouped, out_path, args.indent)
             else:
-                rows = apply_window(rows, args.offset, args.limit)
                 if args.stats:
                     # Summarise the rows that would have been output
                     # (after --filter/--sort-by/--columns/--rename and
@@ -1293,8 +1463,10 @@ def main(argv: list[str] | None = None) -> int:
                                    for c in args.columns]
                     else:
                         columns = []
-                    write_json(compute_stats(rows, columns),
-                               out_path, args.indent)
+                    write_json(compute_stats(
+                        rows, columns,
+                        deduped=deduped if args.dedupe else None),
+                        out_path, args.indent)
                 else:
                     write_json(rows, out_path, args.indent)
     except ConversionError as exc:

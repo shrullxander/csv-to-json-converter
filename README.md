@@ -4,20 +4,33 @@ A small command-line tool that converts CSV to JSON and JSON back to
 CSV, with sensible type inference. It also reads Excel `.xlsx` files
 (needs the optional `openpyxl` package).
 
-## What's new in 1.11.0
+## What's new in 1.13.0
 
-- `--fill-missing VALUE`: replace every empty cell with a default
-  (CSV and `.xlsx`). The value is inferred like a cell —
-  `--fill-missing 0` fills the number `0`, `--fill-missing N/A` the
-  string `"N/A"` — or kept literal with `--no-infer`. It runs before
-  `--filter`/`--group-by`/`--columns`/`--nested`/`--stats`, so the
-  filled value behaves as if the source had contained it.
-- Empty-result validation fixes: `--group-by` on a column dropped by
-  `--columns` no longer falsely errors as unknown when `--filter`
-  matches nothing (it now yields `{}`), an unknown `--sort-by`
-  column errors even on an empty result instead of silently
-  producing `[]`, and `--stats` on an empty result uses the
-  `--rename`d column names.
+- `--dedupe` drops exact duplicate rows, keeping the first
+  occurrence. It works for CSV, `.xlsx`, and `--to-csv`; runs after
+  `--fill-missing`/`--filter`/`--sort-by`/`--columns`/`--rename`
+  and before `--limit`/`--offset`/`--nested`/`--group-by`/`--stats`;
+  and reports the removed count on stderr (plus a `"deduped"` field
+  in `--stats` output), never on stdout. See "Drop duplicate rows"
+  below.
+- `--stats` mean overflow fix: a column like `[1e308, 1e308]` used
+  to emit bare `Infinity` (invalid JSON) as its mean, and a
+  400-digit integer column crashed with an uncaught
+  `OverflowError`. The mean is now computed overflow-safely
+  (exactly, when the plain sum would overflow).
+
+## What's new in 1.12.0
+
+- `--rename` is now repeatable: `--rename name=full_name
+  --rename age=years` accumulates into one mapping (the same as
+  `--rename name=full_name,age=years`, and the two forms mix). A
+  second `--rename` used to silently replace the first. Renaming
+  one column twice — within one flag or across repeats — is a
+  usage error.
+- Empty-result validation fix: an unknown `--rename` column now
+  errors even when `--filter` matches nothing or the file is
+  header-only (CSV and `.xlsx`), instead of being silently ignored
+  and producing `[]` with exit 0.
 
 ## Install
 
@@ -38,6 +51,7 @@ python csv_to_json.py data.csv --out data.json
 python csv_to_json.py data.csv --out data.json --indent 4
 python csv_to_json.py data.tsv --out data.json
 python csv_to_json.py data.csv --rename name=full_name,age=years
+python csv_to_json.py data.csv --rename name=full_name --rename age=years
 ```
 
 ### Excel `.xlsx` input
@@ -139,9 +153,37 @@ their plain spelling (`36`, not `"36.0"`), booleans become
 (so the name is the original column, the group column need not be
 output, and grouped rows are nested like any other when `--nested`
 is on), and the `--limit`/`--offset` window counts flat rows before
-grouping. An unknown column name is an error listing the available
+grouping (after `--dedupe`, when it is on). An unknown column name is an error listing the available
 columns, like `--columns`. `--group-by` is CSV → JSON only; with
 `--to-csv` it is a usage error.
+
+Drop duplicate rows:
+
+```bash
+python csv_to_json.py data.csv --dedupe
+python csv_to_json.py data.xlsx --dedupe --columns name,city
+python csv_to_json.py data.json --to-csv --dedupe
+# note: --dedupe removed 2 duplicate row(s)   (on stderr)
+```
+
+`--dedupe` removes exact duplicate rows, keeping the first
+occurrence and the order of the rest. It works for CSV, `.xlsx`,
+and `--to-csv` alike. "Exact" is type-sensitive: `1`, `1.0`,
+`true`, and `"1"` are four different cell values, and `null`
+differs from `""`. The pipeline order is `--fill-missing`, then
+`--filter`, then `--sort-by`, then `--columns`/`--rename`, then
+`--dedupe`, then the `--limit`/`--offset` window, then
+`--nested`/`--group-by` assembly (and `--stats` summarises the
+deduped window) — so dedupe sees the rows as they will be output
+(two rows differing only in a column dropped by `--columns` count
+as duplicates) and the window counts deduped rows, not raw ones.
+With `--group-by`, a row's group value is part of its identity:
+identical output rows in different groups are both kept, while a
+duplicate inside one group is dropped. The removed count is
+reported on stderr (`note: --dedupe removed N duplicate row(s)`,
+even when N is 0), never on stdout, so the JSON/CSV output stays
+machine-readable; with `--stats` the summary also gains a
+`"deduped": N` field.
 
 Summarise a file instead of converting it:
 
@@ -169,10 +211,14 @@ Instead of the rows, the output is a summary object:
 `"null"` when every value is null); `count` is the non-null count,
 `null` the null count, and `distinct` the number of distinct
 non-null values. Numeric columns also get `min`, `max`, and `mean`
-(a float, even for all-int columns). It works for CSV and `.xlsx`,
+(a float, even for all-int columns — except an exact mean beyond
+float range, which stays an integer; v1.13.0 fix: `[1e308, 1e308]`
+used to report `Infinity`, and a 400-digit integer column crashed). It works for CSV and `.xlsx`,
 applies after `--filter`/`--sort-by`/`--columns`/`--rename`/
-`--limit`/`--offset` — so it summarises the filtered, selected,
-renamed window, under the output column names — and takes `--indent`
+`--dedupe`/`--limit`/`--offset` — so it summarises the filtered,
+selected, renamed, deduped window, under the output column names
+(with `--dedupe` it gains a `"deduped"` count) — and takes
+`--indent`
 and `--out` like normal output. It is not valid with `--to-csv`,
 `--nested`, or `--group-by`.
 
@@ -191,13 +237,36 @@ on it is inferred the same way (`0` → the number `0`, `true` → `true`,
 `N/A` → the string `"N/A"`), and with `--no-infer` it stays the
 literal string. An empty or whitespace-only `VALUE` is a usage error.
 Filling runs right after reading, before `--filter`, `--sort-by`,
-`--group-by`, `--columns`, `--rename`, `--nested`, and `--stats` — so
+`--group-by`, `--columns`, `--rename`, `--dedupe`, `--nested`, and
+`--stats` — so
 `--filter note=N/A` matches filled cells, `--group-by` groups them
 under `N/A` rather than `""`, and `--stats` counts the fill instead
 of a null. Blank rows are still skipped before filling, so an
 all-empty row is not resurrected, and present-but-falsy values (`0`,
 `false`) are untouched. `--fill-missing` is CSV → JSON only; with
 `--to-csv` it is a usage error.
+
+Rename columns in the output:
+
+```bash
+python csv_to_json.py data.csv --rename name=full_name,age=years
+python csv_to_json.py data.csv --rename name=full_name --rename age=years
+python csv_to_json.py data.json --to-csv --rename a=alpha --rename b=beta
+```
+
+`--rename OLD=NEW,...` takes comma-separated pairs and the flag itself
+is repeatable — every occurrence accumulates into one mapping, so the
+two CSV examples above are identical, and the forms mix
+(`--rename name=full_name,age=years --rename active=is_active`).
+Renaming one column twice, within one flag or across repeats, is a
+usage error. It applies after `--filter`/`--columns` (so those still
+use the original names) and before `--nested` (a renamed key nests
+like any other header); in `--to-csv` mode the new names become the
+CSV header. Renaming to a name that already exists in the output, or
+two columns to the same name, is an error, as is renaming a column
+that is not in the output — including on an empty result (a
+`--filter` that matches nothing, or a header-only file), where an
+unknown rename used to be silently ignored.
 
 ### Nested JSON output (`--nested`)
 
@@ -320,9 +389,10 @@ diff data.csv back.csv   # identical for plain values
 | `--nested` | CSV → JSON: turn dot-notation headers into nested objects. Not valid with `--to-csv`. |
 | `--columns A,B` | Output only these columns, in this order (names must match the header, or the JSON keys for `--to-csv`; with `--nested`, names refer to the flat header). |
 | `--filter COL=VALUE` | Keep only rows where column `COL` equals `VALUE` (exact, case-sensitive); repeatable, rows must match all filters. Works for CSV, `.xlsx`, and `--to-csv`; runs before `--columns` and `--limit`/`--offset`. |
-| `--rename OLD=NEW,...` | Rename columns in the output (`--rename name=full_name,age=years`). Applies after `--filter`/`--columns` (which use the original names) and before `--nested`; in `--to-csv` mode the new names become the CSV header. Renaming to an existing name, or two columns to the same name, is an error. |
+| `--rename OLD=NEW,...` | Rename columns in the output (`--rename name=full_name,age=years`); repeatable, every occurrence accumulates. Applies after `--filter`/`--columns` (which use the original names) and before `--nested`; in `--to-csv` mode the new names become the CSV header. Renaming one column twice, renaming to an existing name, or two columns to the same name is an error. |
 | `--sort-by COLUMN` | Sort rows by this column before output (ascending, stable; numbers sort numerically, strings as text; null sorts first). Runs after `--filter` and before `--columns`/`--rename`/`--limit`/`--offset`. |
 | `--group-by COLUMN` | Group the output rows by this column: emit a JSON object mapping each distinct value to its rows (keys in first-seen order; empty/missing values group under `""`). Runs after `--filter`/`--sort-by` and before `--columns`/`--rename`/`--nested`; the `--limit`/`--offset` window counts flat rows before grouping. CSV → JSON only. |
+| `--dedupe` | Drop exact duplicate rows, keeping the first occurrence (type-sensitive: `1`, `1.0`, `true`, `"1"` differ). Works for CSV, `.xlsx`, and `--to-csv`; runs after `--fill-missing`/`--filter`/`--sort-by`/`--columns`/`--rename` and before `--limit`/`--offset`/`--nested`/`--group-by`/`--stats`. Removed count goes to stderr (and a `"deduped"` field with `--stats`). |
 | `--fill-missing VALUE` | CSV → JSON: replace every empty cell with `VALUE`, inferred like a cell (`0` → number, `N/A` → string; literal with `--no-infer`). Runs before `--filter`/`--sort-by`/`--group-by`/`--columns`/`--rename`/`--nested`/`--stats`. Not valid with `--to-csv`. |
 | `--stats` | CSV → JSON: emit a row/column summary instead of the rows (row count; per column: type, non-null/null counts, distinct count, and min/max/mean for numeric columns). Applies after `--filter`/`--sort-by`/`--columns`/`--rename`/`--limit`/`--offset`, under the output column names. Not valid with `--to-csv`, `--nested`, or `--group-by`. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |

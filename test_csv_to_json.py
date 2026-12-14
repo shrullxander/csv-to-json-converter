@@ -786,6 +786,41 @@ class RenameTests(unittest.TestCase):
             self.assertEqual(code, 2, msg=(spec, err))
             self.assertNotIn("Traceback", err)
 
+    def test_rename_flag_is_repeatable_and_accumulates(self):
+        # v1.12.0: --rename already took comma-separated pairs, but a
+        # second --rename flag silently replaced the first. Every
+        # occurrence now accumulates into one mapping.
+        rows = self._convert("--rename", "name=full_name",
+                             "--rename", "age=years")
+        self.assertEqual(list(rows[0].keys()),
+                         ["full_name", "years", "active"])
+        # Repeats and comma pairs mix freely.
+        rows = self._convert("--rename", "name=full_name,age=years",
+                             "--rename", "active=is_active")
+        self.assertEqual(list(rows[0].keys()),
+                         ["full_name", "years", "is_active"])
+        # ... including in --to-csv mode.
+        code, out, err = run_cli(str(self.json), "--to-csv",
+                                 "--rename", "a=alpha",
+                                 "--rename", "b=beta")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["alpha,beta", "1,2", "3,4"])
+
+    def test_rename_same_column_twice_across_repeats_rejected(self):
+        code, out, err = run_cli(str(self.csv),
+                                 "--rename", "name=full_name",
+                                 "--rename", "name=other")
+        self.assertEqual(code, 2)
+        self.assertIn("--rename names column(s) twice: name", err)
+        self.assertEqual(out, "")
+
+    def test_rename_two_columns_to_same_name_across_repeats_rejected(self):
+        code, _, err = run_cli(str(self.csv),
+                               "--rename", "name=x",
+                               "--rename", "age=x")
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate column name(s): x", err)
+
     def test_rename_unit(self):
         self.assertEqual(
             csv_to_json.rename_rows([{"a": 1, "b": 2}], [("a", "x")]),
@@ -1570,6 +1605,51 @@ class EmptyResultValidationTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("--sort-by names unknown column: zz", err)
 
+    def test_rename_unknown_column_empty_result_errors(self):
+        # v1.12.0 fix: --rename was validated only against surviving
+        # rows, so on a --filter-emptied result an unknown rename was
+        # silently ignored ([] with exit 0) instead of erroring like
+        # --sort-by/--group-by on an empty result.
+        code, out, err = run_cli(str(self.csv), "--filter", "name=Nobody",
+                                 "--rename", "zz=new")
+        self.assertEqual(code, 1)
+        self.assertIn("--rename names unknown column(s): zz", err)
+        self.assertIn("available columns: name, age, city", err)
+        self.assertEqual(out, "")
+
+    def test_rename_unknown_column_header_only_errors(self):
+        header_only = self.dir / "header.csv"
+        header_only.write_text("name,age\n", encoding="utf-8")
+        code, out, err = run_cli(str(header_only), "--rename", "zz=new")
+        self.assertEqual(code, 1)
+        self.assertIn("--rename names unknown column(s): zz", err)
+        self.assertEqual(out, "")
+        # A valid rename on an empty result is still just [].
+        code, out, err = run_cli(str(header_only),
+                                 "--rename", "name=full_name",
+                                 "--rename", "age=years")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(json.loads(out), [])
+
+    def test_rename_of_dropped_column_empty_result_errors(self):
+        code, _, err = run_cli(str(self.csv), "--columns", "name",
+                               "--filter", "name=Nobody",
+                               "--rename", "age=years")
+        self.assertEqual(code, 1)
+        self.assertIn("--rename names unknown column(s): age", err)
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_rename_unknown_column_empty_xlsx_errors(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["name", "age"])
+        path = self.dir / "header.xlsx"
+        wb.save(path)
+        code, out, err = run_cli(str(path), "--rename", "zz=new")
+        self.assertEqual(code, 1)
+        self.assertIn("--rename names unknown column(s): zz", err)
+        self.assertEqual(out, "")
+
     def test_stats_empty_result_uses_renamed_columns(self):
         code, out, err = run_cli(str(self.csv), "--stats",
                                  "--filter", "name=Nobody",
@@ -1578,6 +1658,221 @@ class EmptyResultValidationTests(unittest.TestCase):
         self.assertEqual(code, 0, msg=err)
         self.assertEqual(list(json.loads(out)["columns"]),
                          ["years", "name"])
+
+
+class DedupeTests(unittest.TestCase):
+    """--dedupe (v1.13.0): drop exact duplicate rows, keeping the
+    first occurrence; removed count on stderr (and in --stats)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text(
+            "name,age,city\n"
+            "Ada,36,Paris\n"
+            "Grace,28,Rome\n"
+            "Ada,36,Paris\n"
+            "Ada,99,Paris\n"
+            "Grace,28,Rome\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out), err
+
+    def test_basic_keeps_first_occurrence_and_order(self):
+        rows, err = self._convert(self.csv, "--dedupe")
+        self.assertEqual(rows, [
+            {"name": "Ada", "age": 36, "city": "Paris"},
+            {"name": "Grace", "age": 28, "city": "Rome"},
+            {"name": "Ada", "age": 99, "city": "Paris"},
+        ])
+        self.assertIn("note: --dedupe removed 2 duplicate row(s)", err)
+
+    def test_no_duplicates_reports_zero_and_stdout_stays_json(self):
+        path = self.dir / "uniq.csv"
+        path.write_text("a\n1\n2\n", encoding="utf-8")
+        rows, err = self._convert(path, "--dedupe")
+        self.assertEqual(rows, [{"a": 1}, {"a": 2}])
+        self.assertIn("removed 0 duplicate", err)
+
+    def test_exact_is_type_sensitive(self):
+        # 1, 1.0, true, "1", null, and "" are all different values.
+        kept, keys, removed = csv_to_json.dedupe_rows([
+            {"a": 1}, {"a": 1.0}, {"a": True}, {"a": "1"},
+            {"a": None}, {"a": ""}, {"a": 1}, {"a": None},
+        ])
+        self.assertEqual([r["a"] for r in kept],
+                         [1, 1.0, True, "1", None, ""])
+        self.assertIsNone(keys)
+        self.assertEqual(removed, 2)
+        # Nested values compare by content, key order aside.
+        kept, _, removed = csv_to_json.dedupe_rows(
+            [{"a": {"x": 1, "y": 2}}, {"a": {"y": 2, "x": 1}}])
+        self.assertEqual((len(kept), removed), (1, 1))
+
+    def test_filter_runs_before_dedupe(self):
+        rows, err = self._convert(self.csv, "--dedupe",
+                                  "--filter", "city=Paris")
+        self.assertEqual([r["age"] for r in rows], [36, 99])
+        self.assertIn("removed 1 duplicate", err)
+
+    def test_columns_projection_counts_as_duplicate(self):
+        # Rows differing only in a dropped column are duplicates of
+        # the output shape.
+        rows, err = self._convert(self.csv, "--dedupe",
+                                  "--columns", "name")
+        self.assertEqual(rows, [{"name": "Ada"}, {"name": "Grace"}])
+        self.assertIn("removed 3 duplicate", err)
+
+    def test_sort_and_window_after_dedupe(self):
+        # Sorted by age: 28, 28, 36, 36, 99 -> dedupe -> 28, 36, 99;
+        # limit 2 then takes 28 and 36 (window counts deduped rows).
+        rows, _ = self._convert(self.csv, "--dedupe",
+                                "--sort-by", "age", "--limit", "2")
+        self.assertEqual([r["age"] for r in rows], [28, 36])
+        rows, _ = self._convert(self.csv, "--dedupe", "--offset", "1",
+                                "--limit", "1")
+        self.assertEqual(rows, [{"name": "Grace", "age": 28,
+                                 "city": "Rome"}])
+
+    def test_rename_nested_and_fill_missing(self):
+        rows, _ = self._convert(self.csv, "--dedupe",
+                                "--rename", "name=full_name",
+                                "--columns", "name,age")
+        self.assertEqual(rows[0], {"full_name": "Ada", "age": 36})
+        self.assertEqual(len(rows), 3)
+        path = self.dir / "nested.csv"
+        path.write_text("user.name,user.age\nAda,36\nAda,36\n",
+                        encoding="utf-8")
+        rows, err = self._convert(path, "--dedupe", "--nested")
+        self.assertEqual(rows, [{"user": {"name": "Ada", "age": 36}}])
+        self.assertIn("removed 1 duplicate", err)
+        # Filling runs first, so a filled row can duplicate another.
+        path.write_text("name,note\nAda,\nAda,N/A\n", encoding="utf-8")
+        rows, err = self._convert(path, "--dedupe",
+                                  "--fill-missing", "N/A")
+        self.assertEqual(rows, [{"name": "Ada", "note": "N/A"}])
+        self.assertIn("removed 1 duplicate", err)
+
+    def test_group_by_identity_includes_group_value(self):
+        path = self.dir / "group.csv"
+        path.write_text("city,name\nParis,Ada\nRome,Ada\nParis,Ada\n",
+                        encoding="utf-8")
+        # --columns drops the group column: the Rome Ada is not a
+        # duplicate of the Paris Ada, but the second Paris Ada is.
+        grouped, err = self._convert(path, "--dedupe",
+                                     "--group-by", "city",
+                                     "--columns", "name")
+        self.assertEqual(grouped, {"Paris": [{"name": "Ada"}],
+                                   "Rome": [{"name": "Ada"}]})
+        self.assertIn("removed 1 duplicate", err)
+        # Window counts deduped flat rows before grouping.
+        grouped, _ = self._convert(path, "--dedupe",
+                                   "--group-by", "city",
+                                   "--limit", "2")
+        self.assertEqual(list(grouped), ["Paris", "Rome"])
+
+    def test_stats_summarises_deduped_and_reports_field(self):
+        stats, err = self._convert(self.csv, "--dedupe", "--stats")
+        self.assertEqual(stats["rows"], 3)
+        self.assertEqual(stats["deduped"], 2)
+        self.assertEqual(stats["columns"]["age"]["count"], 3)
+        self.assertIn("removed 2 duplicate", err)
+        # Without --dedupe there is no deduped field.
+        stats, _ = self._convert(self.csv, "--stats")
+        self.assertNotIn("deduped", stats)
+
+    def test_to_csv_supported(self):
+        path = self.dir / "data.json"
+        path.write_text(json.dumps([
+            {"a": 1, "b": "x"}, {"a": 1, "b": "x"},
+            {"a": 1.0, "b": "x"}, {"a": 2, "b": "y"},
+        ]), encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv", "--dedupe")
+        self.assertEqual(code, 0, msg=err)
+        # 1 and 1.0 are different values, so both survive.
+        self.assertEqual(out.replace("\r\n", "\n"),
+                         "a,b\n1,x\n1.0,x\n2,y\n")
+        self.assertIn("removed 1 duplicate", err)
+
+    def test_out_file_still_reports_on_stderr(self):
+        out_path = self.dir / "out.json"
+        code, out, err = run_cli(str(self.csv), "--dedupe",
+                                 "--out", str(out_path))
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out, "")
+        self.assertIn("removed 2 duplicate", err)
+        self.assertEqual(len(json.loads(
+            out_path.read_text(encoding="utf-8"))), 3)
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_xlsx_dedupe(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["name", "age"])
+        ws.append(["Ada", 36])
+        ws.append(["Ada", 36])
+        ws.append(["Grace", 28])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        rows, err = self._convert(path, "--dedupe")
+        self.assertEqual(rows, [{"name": "Ada", "age": 36},
+                                {"name": "Grace", "age": 28}])
+        self.assertIn("removed 1 duplicate", err)
+
+
+class StatsMeanOverflowTests(unittest.TestCase):
+    """v1.13.0 fix: --stats mean overflowed on extreme numbers —
+    [1e308, 1e308] emitted bare Infinity (invalid JSON) and a
+    400-digit int column crashed with an uncaught OverflowError."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_float_mean_does_not_overflow_to_infinity(self):
+        path = self.dir / "big.csv"
+        path.write_text("a\n1e308\n1e308\n", encoding="utf-8")
+        code, out, err = run_cli(str(path), "--stats")
+        self.assertEqual(code, 0, msg=err)
+        self.assertNotIn("Infinity", out)
+        # Strict parse: reject NaN/Infinity constants outright.
+        stats = json.loads(
+            out, parse_constant=lambda name: (_ for _ in ()).throw(
+                ValueError(name)))
+        self.assertEqual(stats["columns"]["a"]["mean"], 1e308)
+
+    def test_huge_int_mean_does_not_crash(self):
+        digits = "9" * 400
+        path = self.dir / "huge.csv"
+        path.write_text(f"a\n{digits}\n{digits}\n", encoding="utf-8")
+        code, out, err = run_cli(str(path), "--stats")
+        self.assertEqual(code, 0, msg=err)
+        self.assertNotIn("Traceback", err)
+        stats = json.loads(out)
+        self.assertEqual(stats["columns"]["a"]["mean"], int(digits))
+
+    def test_unit_mean_edge_cases(self):
+        # Cancellation through overflow: exact mean is finite.
+        self.assertEqual(
+            csv_to_json.column_stats([1e308, 1e308, -1e308])["mean"],
+            1e308 / 3)
+        # Non-integer mean beyond float range rounds to nearest int.
+        huge = 10 ** 400
+        self.assertEqual(
+            csv_to_json.column_stats([huge, huge + 1])["mean"], huge)
+        # Ordinary means are unchanged floats.
+        self.assertEqual(csv_to_json.column_stats([1, 2])["mean"], 1.5)
+        self.assertIsInstance(
+            csv_to_json.column_stats([2, 4])["mean"], float)
 
 
 if __name__ == "__main__":
