@@ -4,6 +4,22 @@ A small command-line tool that converts CSV to JSON and JSON back to
 CSV, with sensible type inference. It also reads Excel `.xlsx` files
 (needs the optional `openpyxl` package).
 
+## What's new in 1.14.0
+
+- `--transpose` flips the final table (rows become columns, columns
+  become rows) for CSV, `.xlsx`, and `--to-csv`. It runs last, after
+  `--fill-missing`/`--filter`/`--sort-by`/`--columns`/`--rename`/
+  `--dedupe` and the `--limit`/`--offset` window, so those flags
+  shape the original orientation; each original column becomes one
+  output row (`{"column": name, "row_1": ..., "row_2": ...}`, or one
+  CSV line under a `column,row_1,row_2,...` header). It cannot be
+  combined with `--nested`, `--group-by`, or `--stats`. See
+  "Transpose rows and columns" below.
+- `--to-csv` huge-integer fix: a JSON integer with more digits than
+  Python's int↔str conversion cap (4300 by default) crashed with an
+  uncaught `ValueError` traceback. It is now a clean error, like the
+  `1e999` overflow rejection.
+
 ## What's new in 1.13.0
 
 - `--dedupe` drops exact duplicate rows, keeping the first
@@ -185,6 +201,49 @@ even when N is 0), never on stdout, so the JSON/CSV output stays
 machine-readable; with `--stats` the summary also gains a
 `"deduped": N` field.
 
+Transpose rows and columns:
+
+```bash
+python csv_to_json.py data.csv --transpose
+python csv_to_json.py data.xlsx --transpose --columns name,age
+python csv_to_json.py data.json --to-csv --transpose
+```
+
+`--transpose` flips the final table: each original column becomes
+one output row, and each original row becomes a numbered field.
+For CSV/`.xlsx` → JSON, `name,age` with rows `Ada,36` and
+`Grace,28` becomes:
+
+```json
+[
+  {"column": "name", "row_1": "Ada", "row_2": "Grace"},
+  {"column": "age", "row_1": 36, "row_2": 28}
+]
+```
+
+For `--to-csv` the same table becomes CSV with a
+`column,row_1,row_2` header and one line per original column
+(`name,Ada,Grace` / `age,36,28`). The original column names are
+values in the `column` field, never output keys, so a column
+literally named `column` or `row_1` cannot collide. Values keep
+their types (inferred, `--no-infer`, or native `.xlsx`/JSON types).
+
+Transpose runs **last** — after `--fill-missing`, `--filter`,
+`--sort-by`, `--columns`, `--rename`, `--dedupe`, and the
+`--limit`/`--offset` window — so every other flag names and shapes
+the original orientation, and only the surviving table is flipped
+(e.g. `--sort-by age --limit 3 --transpose` flips the three
+youngest rows). Ragged rows pad with `null` (empty in CSV output):
+a short CSV row, or a JSON row missing a key (the `--to-csv`
+columns are the union of the JSON keys in first-appearance order,
+or `--columns` when given). With no surviving data rows —
+header-only input, a `--filter` matching nothing, `--limit 0` —
+the output still has one row per original column holding just its
+name (`{"column": "age"}`, or a `column`-only CSV): the header is
+data once transposed, so it is not dropped. `--transpose` cannot
+be combined with `--nested`, `--group-by`, or `--stats` (those
+outputs are not flat tables); that is a usage error.
+
 Summarise a file instead of converting it:
 
 ```bash
@@ -220,7 +279,7 @@ selected, renamed, deduped window, under the output column names
 (with `--dedupe` it gains a `"deduped"` count) — and takes
 `--indent`
 and `--out` like normal output. It is not valid with `--to-csv`,
-`--nested`, or `--group-by`.
+`--nested`, `--group-by`, or `--transpose`.
 
 Fill empty cells with a default value:
 
@@ -394,7 +453,8 @@ diff data.csv back.csv   # identical for plain values
 | `--group-by COLUMN` | Group the output rows by this column: emit a JSON object mapping each distinct value to its rows (keys in first-seen order; empty/missing values group under `""`). Runs after `--filter`/`--sort-by` and before `--columns`/`--rename`/`--nested`; the `--limit`/`--offset` window counts flat rows before grouping. CSV → JSON only. |
 | `--dedupe` | Drop exact duplicate rows, keeping the first occurrence (type-sensitive: `1`, `1.0`, `true`, `"1"` differ). Works for CSV, `.xlsx`, and `--to-csv`; runs after `--fill-missing`/`--filter`/`--sort-by`/`--columns`/`--rename` and before `--limit`/`--offset`/`--nested`/`--group-by`/`--stats`. Removed count goes to stderr (and a `"deduped"` field with `--stats`). |
 | `--fill-missing VALUE` | CSV → JSON: replace every empty cell with `VALUE`, inferred like a cell (`0` → number, `N/A` → string; literal with `--no-infer`). Runs before `--filter`/`--sort-by`/`--group-by`/`--columns`/`--rename`/`--nested`/`--stats`. Not valid with `--to-csv`. |
-| `--stats` | CSV → JSON: emit a row/column summary instead of the rows (row count; per column: type, non-null/null counts, distinct count, and min/max/mean for numeric columns). Applies after `--filter`/`--sort-by`/`--columns`/`--rename`/`--limit`/`--offset`, under the output column names. Not valid with `--to-csv`, `--nested`, or `--group-by`. |
+| `--stats` | CSV → JSON: emit a row/column summary instead of the rows (row count; per column: type, non-null/null counts, distinct count, and min/max/mean for numeric columns). Applies after `--filter`/`--sort-by`/`--columns`/`--rename`/`--limit`/`--offset`, under the output column names. Not valid with `--to-csv`, `--nested`, `--group-by`, or `--transpose`. |
+| `--transpose` | Flip the final table: each original column becomes one output row `{"column": name, "row_1": ..., "row_2": ...}` (CSV/`.xlsx` → JSON) or one CSV line under a `column,row_1,row_2,...` header (`--to-csv`). Runs last, after `--fill-missing`/`--filter`/`--sort-by`/`--columns`/`--rename`/`--dedupe` and `--limit`/`--offset`; ragged rows pad with `null`/empty; with no surviving rows the output still lists one row per original column. Not valid with `--nested`, `--group-by`, or `--stats`. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 
@@ -448,6 +508,16 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
   `1e999` is valid JSON text but has no float64 value; it used to be
   written out as bare `inf`. (CSV → JSON keeps such cells as strings
   for the same reason; `nan`/`inf` literals were already rejected.)
+  An integer with more digits than Python's int↔str conversion cap
+  (4300 by default) is likewise rejected with a clean error — it
+  used to crash with an uncaught traceback (v1.14.0 fix), and it
+  could not be written back out as CSV text either.
+- **`--transpose` invents its output names.** Original column names
+  become values under a `column` field and original rows become
+  `row_1`, `row_2`, … fields/columns; there is no way to name them
+  yourself (rename the original columns with `--rename` first if
+  the `column` values need different names). Transposing twice
+  does not restore the original table.
 - **UTF-8 only.** Input is read as UTF-8 (a BOM is tolerated). Other
   encodings (e.g. Latin-1, UTF-16) are not supported.
 - **Quoting follows Python's `csv` module** (RFC 4180 style). Exotic quoting

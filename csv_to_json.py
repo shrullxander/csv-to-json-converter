@@ -8,14 +8,14 @@ Usage:
                             [--columns A,B] [--filter COL=VALUE ...]
                             [--rename OLD=NEW,... ...] [--sort-by COLUMN]
                             [--group-by COLUMN] [--stats]
-                            [--fill-missing VALUE] [--dedupe]
+                            [--fill-missing VALUE] [--dedupe] [--transpose]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
-                            [--filter COL=VALUE ...]
+                            [--filter COL=VALUE ...] [--transpose]
     python csv_to_json.py input.json --to-csv [--out output.csv]
                             [--delimiter C] [--limit N] [--offset N]
                             [--filter COL=VALUE ...] [--sort-by COLUMN]
-                            [--dedupe]
+                            [--dedupe] [--transpose]
 
 CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
 the file when --delimiter is omitted; --delimiter overrides the guess.
@@ -120,6 +120,29 @@ is reported on stderr ("note: --dedupe removed N duplicate
 row(s)"), never on stdout, so the JSON/CSV output stays clean;
 with --stats the summary also gains a "deduped": N field.
 
+--transpose flips the final table (rows become columns, columns
+become rows). It runs last, after --fill-missing/--filter/
+--sort-by/--columns/--rename/--dedupe and the --limit/--offset
+window, so every other flag names and shapes the original
+orientation and only the surviving table is flipped. Each original
+column becomes one output row: {"column": <original name>,
+"row_1": <first row's value>, "row_2": ..., ...} for CSV/.xlsx ->
+JSON, and a CSV with header "column,row_1,row_2,..." and one line
+per original column for --to-csv (whose columns are the union of
+the JSON keys, in first-appearance order, or --columns when given).
+Original names are values in the "column" field, never output keys,
+so a column literally named "column" or "row_1" cannot collide.
+Values keep their types (inferred, --no-infer, or native .xlsx /
+JSON types). Ragged rows are padded: a short CSV/.xlsx row already
+reads as null, and a JSON row missing a key transposes as null
+(empty in CSV output). With no surviving data rows (header-only
+input, a --filter matching nothing, --limit 0) the output still
+has one row per original column, holding just its name
+({"column": name} / a "column"-only CSV) — the header is data once
+transposed, so it is not dropped. --transpose cannot be combined
+with --nested, --group-by, or --stats (those outputs are not flat
+tables); that is a usage error.
+
 --stats replaces the row output with a summary of the rows that
 would have been output: {"rows": N, "columns": {name: {...}}}, one
 entry per column (in output order) with its type ("string",
@@ -132,7 +155,7 @@ selected, renamed, deduped window (column names are the output
 names; with --dedupe the summary gains a "deduped" count), and it
 works
 for CSV and .xlsx input. It is not valid with --to-csv, --nested,
-or --group-by.
+--group-by, or --transpose.
 
 Blank data rows — a completely empty line, a line holding only the
 delimiter (",,") or only whitespace — are skipped, not converted into
@@ -170,7 +193,7 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -512,6 +535,32 @@ def _report_dedupe(removed: int) -> None:
           file=sys.stderr)
 
 
+def transpose_rows(rows: list[dict], columns: list[str]) -> list[dict]:
+    """Flip a flat table (--transpose): one output row per column.
+
+    ``[{"name": "Ada", "age": 36}, {"name": "Grace", "age": 28}]``
+    with columns ``["name", "age"]`` becomes ``[{"column": "name",
+    "row_1": "Ada", "row_2": "Grace"}, {"column": "age", "row_1": 36,
+    "row_2": 28}]``. The original column names are values under the
+    ``"column"`` key and the original rows are numbered from 1
+    (``row_1``, ``row_2``, ...), so no original name — not even
+    ``"column"`` or ``"row_1"`` itself — can collide with an output
+    key. *columns* is explicit (not read off the first row) so an
+    empty *rows* still transposes to one ``{"column": name}`` row
+    per column, and ragged rows (JSON -> CSV rows with differing
+    keys) pad with None for a column they lack. Keys in a row that
+    are not in *columns* are ignored; callers pass the full output
+    column list (header / --columns / union of JSON keys, renamed).
+    Values are carried over unchanged, types included.
+    """
+    return [
+        {"column": column,
+         **{f"row_{i}": row.get(column)
+            for i, row in enumerate(rows, start=1)}}
+        for column in columns
+    ]
+
+
 def _json_type_name(value) -> str:
     """One value's JSON type name for --stats.
 
@@ -619,13 +668,19 @@ def compute_stats(rows: list[dict], columns: list[str],
     return stats
 
 
-def read_csv(path: Path, delimiter: str | None, infer: bool,
-             columns: list[str] | None = None,
-             filters: list[tuple[str, str]] | None = None,
-             sort_by: str | None = None,
-             group_by: str | None = None,
-             rename: list[tuple[str, str]] | None = None) -> list[dict]:
-    """Read a CSV file into a list of dicts. Raises ConversionError.
+def _read_csv_table(path: Path, delimiter: str | None, infer: bool,
+                    columns: list[str] | None = None,
+                    filters: list[tuple[str, str]] | None = None,
+                    sort_by: str | None = None,
+                    group_by: str | None = None,
+                    rename: list[tuple[str, str]] | None = None
+                    ) -> tuple[list[dict], list[str]]:
+    """Read a CSV file into (rows, header). Raises ConversionError.
+
+    The header is returned alongside the rows because --transpose
+    needs the column names even when no data rows survive
+    (header-only input, a --filter matching nothing, --limit 0);
+    read_csv() below keeps the rows-only shape for other callers.
 
     delimiter=None means auto-detect from the file's first lines.
     columns (from --columns) is validated against the header here, so
@@ -731,6 +786,20 @@ def read_csv(path: Path, delimiter: str | None, infer: bool,
             ) from exc
         except csv.Error as exc:
             raise ConversionError(f"malformed CSV: {exc}") from exc
+        header = list(reader.fieldnames or [])
+    return rows, header
+
+
+def read_csv(path: Path, delimiter: str | None, infer: bool,
+             columns: list[str] | None = None,
+             filters: list[tuple[str, str]] | None = None,
+             sort_by: str | None = None,
+             group_by: str | None = None,
+             rename: list[tuple[str, str]] | None = None) -> list[dict]:
+    """Read a CSV file into a list of dicts (see _read_csv_table)."""
+    rows, _header = _read_csv_table(
+        path, delimiter, infer, columns=columns, filters=filters,
+        sort_by=sort_by, group_by=group_by, rename=rename)
     return rows
 
 
@@ -768,13 +837,17 @@ def _xlsx_header_cell(value, column: int) -> str:
     return value if isinstance(value, str) else str(value)
 
 
-def read_xlsx(path: Path, sheet: str | None, infer: bool,
-              columns: list[str] | None = None,
-              filters: list[tuple[str, str]] | None = None,
-              sort_by: str | None = None,
-              group_by: str | None = None,
-              rename: list[tuple[str, str]] | None = None) -> list[dict]:
-    """Read an .xlsx workbook into a list of dicts. Raises ConversionError.
+def _read_xlsx_table(path: Path, sheet: str | None, infer: bool,
+                     columns: list[str] | None = None,
+                     filters: list[tuple[str, str]] | None = None,
+                     sort_by: str | None = None,
+                     group_by: str | None = None,
+                     rename: list[tuple[str, str]] | None = None
+                     ) -> tuple[list[dict], list[str]]:
+    """Read an .xlsx workbook into (rows, header). Raises ConversionError.
+
+    The header rides along for --transpose, like _read_csv_table;
+    read_xlsx() below keeps the rows-only shape.
 
     The active sheet is read, or *sheet* when named. Same row model as
     read_csv: the first row is the header, blank rows are skipped,
@@ -880,6 +953,19 @@ def read_xlsx(path: Path, sheet: str | None, infer: bool,
                          for k, v in clean.items()})
         else:
             rows.append({k: _xlsx_cell_string(v) for k, v in clean.items()})
+    return rows, fieldnames
+
+
+def read_xlsx(path: Path, sheet: str | None, infer: bool,
+              columns: list[str] | None = None,
+              filters: list[tuple[str, str]] | None = None,
+              sort_by: str | None = None,
+              group_by: str | None = None,
+              rename: list[tuple[str, str]] | None = None) -> list[dict]:
+    """Read an .xlsx workbook into a list of dicts (see _read_xlsx_table)."""
+    rows, _header = _read_xlsx_table(
+        path, sheet, infer, columns=columns, filters=filters,
+        sort_by=sort_by, group_by=group_by, rename=rename)
     return rows
 
 
@@ -966,6 +1052,28 @@ def _parse_float(raw: str):
     return value
 
 
+def _parse_int(raw: str):
+    """Parse one JSON integer literal, rejecting absurd digit counts.
+
+    Python caps int<->str conversion (4300 digits by default), so a
+    JSON integer with more digits than that made json.loads raise a
+    bare ValueError — uncaught, it crashed --to-csv with a traceback
+    instead of the clean error every other bad input gets (v1.14.0
+    fix). Such a value could not be written back out as CSV text
+    either (the same cap applies), so reject it here like
+    _parse_float rejects overflow to infinity. The digit count is
+    reported, never the literal itself (thousands of digits).
+    """
+    try:
+        return int(raw)
+    except ValueError:
+        digits = len(raw.lstrip("-"))
+        raise json.JSONDecodeError(
+            f"integer with {digits} digits is out of range "
+            f"(too many digits to convert)",
+            raw, 0) from None
+
+
 def read_json(path: Path) -> list[dict]:
     """Read a JSON array of objects. Raises ConversionError."""
     try:
@@ -982,7 +1090,7 @@ def read_json(path: Path) -> list[dict]:
         raise ConversionError(f"cannot read input file: {exc.strerror or exc}") from exc
     try:
         data = json.loads(raw, parse_constant=_reject_constant,
-                          parse_float=_parse_float)
+                          parse_float=_parse_float, parse_int=_parse_int)
     except json.JSONDecodeError as exc:
         raise ConversionError(f"invalid JSON: {exc}") from exc
     if not isinstance(data, list):
@@ -1153,7 +1261,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "distinct, min, max, mean}}}); applies after --filter, "
              "--sort-by, --columns, --rename, and --limit/--offset, "
              "so it summarises the filtered, selected, renamed "
-             "window; not valid with --to-csv, --nested, or --group-by",
+             "window; not valid with --to-csv, --nested, --group-by, or --transpose",
     )
     parser.add_argument(
         "--fill-missing", metavar="VALUE", default=None,
@@ -1180,6 +1288,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "group value is part of a row's identity; the removed "
              "count is reported on stderr (and as a \"deduped\" "
              "field with --stats), never on stdout",
+    )
+    parser.add_argument(
+        "--transpose", action="store_true",
+        help="flip the final table: each original column becomes "
+             "one output row {\"column\": name, \"row_1\": ..., "
+             "\"row_2\": ...} (CSV/.xlsx -> JSON) or one CSV line "
+             "under a \"column,row_1,row_2,...\" header (--to-csv); "
+             "runs last, after --fill-missing/--filter/--sort-by/"
+             "--columns/--rename/--dedupe and --limit/--offset, so "
+             "those flags shape the original orientation; ragged "
+             "rows pad with null/empty; with no surviving rows the "
+             "output still has one row per original column; not "
+             "valid with --nested, --group-by, or --stats",
     )
     parser.add_argument(
         "--sheet", metavar="NAME", default=None,
@@ -1220,6 +1341,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.stats and args.group_by is not None:
         parser.error("--stats cannot be combined with --group-by "
                      "(grouped output is already a summary by value)")
+    if args.transpose and args.nested:
+        parser.error("--transpose cannot be combined with --nested "
+                     "(transpose flips a flat table; nested output "
+                     "is not one)")
+    if args.transpose and args.group_by is not None:
+        parser.error("--transpose cannot be combined with --group-by "
+                     "(grouped output is an object of row arrays, "
+                     "not a flat table)")
+    if args.transpose and args.stats:
+        parser.error("--transpose cannot be combined with --stats "
+                     "(stats summarise the table; transpose flips it)")
     if args.to_csv and args.no_infer:
         # --no-infer controls CSV cell type inference, which --to-csv
         # never does (its values already have JSON types); it used to
@@ -1321,6 +1453,14 @@ def main(argv: list[str] | None = None) -> int:
                 _validate_columns(args.columns, available)
                 rows = select_columns(rows, args.columns)
             fieldnames = args.columns
+            # The output columns in order, known even if no rows
+            # survive: --columns when given, else every key seen
+            # (first-appearance order, so ragged JSON rows transpose
+            # with null/empty padding). --transpose needs this list;
+            # the plain path keeps fieldnames=None so an empty
+            # window without --columns still writes nothing.
+            output_columns = (args.columns if args.columns is not None
+                              else available)
             if args.rename is not None:
                 # Validation uses the columns actually being output
                 # (--columns when given, else every key seen), so a
@@ -1330,8 +1470,10 @@ def main(argv: list[str] | None = None) -> int:
                                 args.columns if args.columns is not None
                                 else available)
                 rows = rename_rows(rows, args.rename)
+                rename = dict(args.rename)
+                output_columns = [rename.get(c, c)
+                                  for c in output_columns]
                 if fieldnames is not None:
-                    rename = dict(args.rename)
                     fieldnames = [rename.get(c, c) for c in fieldnames]
             if args.dedupe:
                 # Dedupe sees the output shape (after --filter,
@@ -1340,25 +1482,32 @@ def main(argv: list[str] | None = None) -> int:
                 rows, _, removed = dedupe_rows(rows)
                 _report_dedupe(removed)
             rows = apply_window(rows, args.offset, args.limit)
-            write_csv(rows, out_path, args.delimiter or ",",
-                      fieldnames=fieldnames)
+            if args.transpose:
+                # Flip last: the header is the original column
+                # names as data under "column", then one row_N
+                # column per surviving row — with zero rows that is
+                # a "column"-only CSV, one line per column name.
+                write_csv(
+                    transpose_rows(rows, output_columns),
+                    out_path, args.delimiter or ",",
+                    fieldnames=["column"] + [f"row_{i}" for i in
+                                             range(1, len(rows) + 1)])
+            else:
+                write_csv(rows, out_path, args.delimiter or ",",
+                          fieldnames=fieldnames)
         else:
             if in_path.suffix.lower() == ".xlsx":
-                rows = read_xlsx(in_path, args.sheet,
-                                 infer=not args.no_infer,
-                                 columns=args.columns,
-                                 filters=args.filters,
-                                 sort_by=args.sort_by,
-                                 group_by=args.group_by,
-                                 rename=args.rename)
+                rows, header = _read_xlsx_table(
+                    in_path, args.sheet, infer=not args.no_infer,
+                    columns=args.columns, filters=args.filters,
+                    sort_by=args.sort_by, group_by=args.group_by,
+                    rename=args.rename)
             else:
-                rows = read_csv(in_path, args.delimiter,
-                                infer=not args.no_infer,
-                                columns=args.columns,
-                                filters=args.filters,
-                                sort_by=args.sort_by,
-                                group_by=args.group_by,
-                                rename=args.rename)
+                rows, header = _read_csv_table(
+                    in_path, args.delimiter, infer=not args.no_infer,
+                    columns=args.columns, filters=args.filters,
+                    sort_by=args.sort_by, group_by=args.group_by,
+                    rename=args.rename)
             if args.fill_missing is not None:
                 # Filling runs first, right after reading: the fill
                 # value is inferred like a cell (or kept literal
@@ -1435,40 +1584,58 @@ def main(argv: list[str] | None = None) -> int:
                 end = (None if args.limit is None
                        else args.offset + args.limit)
                 group_keys = group_keys[args.offset:end]
-            if args.nested:
-                rows = nest_rows(rows)
-            if group_keys is not None:
+            if args.transpose:
+                # Flip last (--nested/--group-by/--stats are usage
+                # errors with --transpose, so group_keys is None
+                # here). With surviving rows their keys are the
+                # output columns; with none, fall back to the
+                # selected/renamed header so the column names still
+                # transpose to one {"column": name} row each instead
+                # of vanishing into [].
+                if rows:
+                    columns = list(rows[0].keys())
+                else:
+                    rename = dict(args.rename or [])
+                    columns = [rename.get(c, c) for c in
+                               (args.columns if args.columns is not None
+                                else header)]
+                write_json(transpose_rows(rows, columns),
+                           out_path, args.indent)
+            elif group_keys is not None:
+                if args.nested:
+                    rows = nest_rows(rows)
                 grouped: dict = {}
                 for key, row in zip(group_keys, rows):
                     grouped.setdefault(key, []).append(row)
                 write_json(grouped, out_path, args.indent)
-            else:
-                if args.stats:
-                    # Summarise the rows that would have been output
-                    # (after --filter/--sort-by/--columns/--rename and
-                    # the --limit/--offset window), under their output
-                    # names. With no rows left and no --columns there
-                    # is nothing to name, so the columns map is empty;
-                    # with --columns the selected names are still
-                    # summarised (all counts zero).
-                    if rows:
-                        columns = list(rows[0].keys())
-                    elif args.columns is not None:
-                        # --rename already validated against
-                        # --columns above; apply it here too, or an
-                        # empty result summarised the pre-rename
-                        # names while a non-empty one used the new.
-                        rename = dict(args.rename or [])
-                        columns = [rename.get(c, c)
-                                   for c in args.columns]
-                    else:
-                        columns = []
-                    write_json(compute_stats(
-                        rows, columns,
-                        deduped=deduped if args.dedupe else None),
-                        out_path, args.indent)
+            elif args.stats:
+                # Summarise the rows that would have been output
+                # (after --filter/--sort-by/--columns/--rename and
+                # the --limit/--offset window), under their output
+                # names. With no rows left and no --columns there
+                # is nothing to name, so the columns map is empty;
+                # with --columns the selected names are still
+                # summarised (all counts zero).
+                if rows:
+                    columns = list(rows[0].keys())
+                elif args.columns is not None:
+                    # --rename already validated against
+                    # --columns above; apply it here too, or an
+                    # empty result summarised the pre-rename
+                    # names while a non-empty one used the new.
+                    rename = dict(args.rename or [])
+                    columns = [rename.get(c, c)
+                               for c in args.columns]
                 else:
-                    write_json(rows, out_path, args.indent)
+                    columns = []
+                write_json(compute_stats(
+                    rows, columns,
+                    deduped=deduped if args.dedupe else None),
+                    out_path, args.indent)
+            else:
+                if args.nested:
+                    rows = nest_rows(rows)
+                write_json(rows, out_path, args.indent)
     except ConversionError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

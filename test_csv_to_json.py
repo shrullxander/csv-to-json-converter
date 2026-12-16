@@ -1875,5 +1875,225 @@ class StatsMeanOverflowTests(unittest.TestCase):
             csv_to_json.column_stats([2, 4])["mean"], float)
 
 
+class TransposeTests(unittest.TestCase):
+    """--transpose (v1.14.0): flip the final table, rows <-> columns.
+
+    Each original column becomes one output row {"column": name,
+    "row_1": ..., "row_2": ...}; it runs last, after every flag that
+    shapes the original orientation, and conflicts (exit 2) with
+    --nested/--group-by/--stats, whose outputs are not flat tables.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.csv = self.dir / "data.csv"
+        self.csv.write_text(
+            "name,age,active,score\n"
+            "Ada,36,true,9.5\n"
+            "Grace,28,false,\n"
+            "Alan,41,true,8\n",
+            encoding="utf-8")
+        self.json = self.dir / "data.json"
+        self.json.write_text(
+            '[{"name": "Ada", "age": 36}, {"name": "Grace", "age": 28}]\n',
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _json(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def _csv(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return out
+
+    def test_basic_csv_to_json_preserves_types_and_order(self):
+        rows = self._json(self.csv, "--transpose")
+        self.assertEqual(rows, [
+            {"column": "name", "row_1": "Ada", "row_2": "Grace",
+             "row_3": "Alan"},
+            {"column": "age", "row_1": 36, "row_2": 28, "row_3": 41},
+            {"column": "active", "row_1": True, "row_2": False,
+             "row_3": True},
+            {"column": "score", "row_1": 9.5, "row_2": None, "row_3": 8},
+        ])
+        self.assertEqual([list(r) for r in rows],
+                         [["column", "row_1", "row_2", "row_3"]] * 4)
+
+    def test_column_named_column_or_row_1_cannot_collide(self):
+        # Original names are values under "column", never output
+        # keys, so even these names transpose cleanly.
+        path = self.dir / "odd.csv"
+        path.write_text("column,row_1\nx,y\n", encoding="utf-8")
+        self.assertEqual(self._json(path, "--transpose"), [
+            {"column": "column", "row_1": "x"},
+            {"column": "row_1", "row_1": "y"},
+        ])
+
+    def test_short_csv_row_pads_with_null(self):
+        path = self.dir / "short.csv"
+        path.write_text("a,b,c\n1,2\n3,4,5\n", encoding="utf-8")
+        self.assertEqual(self._json(path, "--transpose"), [
+            {"column": "a", "row_1": 1, "row_2": 3},
+            {"column": "b", "row_1": 2, "row_2": 4},
+            {"column": "c", "row_1": None, "row_2": 5},
+        ])
+
+    def test_no_surviving_rows_still_lists_columns(self):
+        # Header-only, a filter matching nothing, and --limit 0 all
+        # transpose to one {"column": name} row per column — the
+        # header is data once transposed, so it is not dropped.
+        header_only = self.dir / "header.csv"
+        header_only.write_text("name,age\n", encoding="utf-8")
+        expected = [{"column": "name"}, {"column": "age"}]
+        self.assertEqual(self._json(header_only, "--transpose"), expected)
+        self.assertEqual(
+            self._json(self.csv, "--transpose", "--filter", "name=Zed",
+                       "--columns", "name,age"),
+            expected)
+        self.assertEqual(
+            self._json(self.csv, "--transpose", "--limit", "0",
+                       "--columns", "age,name", "--rename", "age=years"),
+            [{"column": "years"}, {"column": "name"}])
+
+    def test_composes_with_original_orientation_flags(self):
+        # Filter/sort/columns/rename/window all shape the original
+        # table; only the surviving table is flipped. Filter
+        # active=true (Ada, Alan), sort by age (Ada, Alan), keep
+        # name+age renamed, window takes both.
+        rows = self._json(
+            self.csv, "--transpose", "--filter", "active=true",
+            "--sort-by", "age", "--columns", "age,name",
+            "--rename", "age=years", "--offset", "0", "--limit", "2")
+        self.assertEqual(rows, [
+            {"column": "years", "row_1": 36, "row_2": 41},
+            {"column": "name", "row_1": "Ada", "row_2": "Alan"},
+        ])
+
+    def test_composes_with_fill_missing_dedupe_and_no_infer(self):
+        path = self.dir / "dup.csv"
+        path.write_text("a,b\n1,\n1,\n2,x\n", encoding="utf-8")
+        code, out, err = run_cli(str(path), "--transpose",
+                                 "--fill-missing", "N/A", "--dedupe")
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("removed 1 duplicate", err)
+        self.assertEqual(json.loads(out), [
+            {"column": "a", "row_1": 1, "row_2": 2},
+            {"column": "b", "row_1": "N/A", "row_2": "x"},
+        ])
+        rows = self._json(self.csv, "--transpose", "--no-infer",
+                          "--columns", "age", "--limit", "1")
+        self.assertEqual(rows, [{"column": "age", "row_1": "36"}])
+
+    def test_to_csv_basic_and_ragged_keys(self):
+        out = self._csv(self.json, "--to-csv", "--transpose")
+        self.assertEqual(out.splitlines(), [
+            "column,row_1,row_2", "name,Ada,Grace", "age,36,28"])
+        ragged = self.dir / "ragged.json"
+        ragged.write_text(
+            '[{"a": 1, "b": 2}, {"a": 3}, {"b": 4, "c": 5}]\n',
+            encoding="utf-8")
+        # Columns are the union of keys in first-appearance order;
+        # a row missing a key pads with an empty cell.
+        out = self._csv(ragged, "--to-csv", "--transpose")
+        self.assertEqual(out.splitlines(), [
+            "column,row_1,row_2,row_3",
+            "a,1,3,", "b,2,,4", "c,,,5"])
+
+    def test_to_csv_composes_and_empty_window(self):
+        out = self._csv(self.json, "--to-csv", "--transpose",
+                        "--columns", "age,name", "--rename", "age=years",
+                        "--sort-by", "age", "--delimiter", ";")
+        self.assertEqual(out.splitlines(), [
+            "column;row_1;row_2", "years;28;36", "name;Grace;Ada"])
+        # Zero surviving rows: a "column"-only CSV, one line per
+        # original column (unlike plain --to-csv --limit 0).
+        out = self._csv(self.json, "--to-csv", "--transpose",
+                        "--limit", "0")
+        self.assertEqual(out.splitlines(), ["column", "name", "age"])
+        out = self._csv(self.json, "--to-csv", "--transpose",
+                        "--filter", "name=Zed")
+        self.assertEqual(out.splitlines(), ["column", "name", "age"])
+
+    def test_conflicts_are_usage_errors(self):
+        for extra in (("--nested",), ("--group-by", "name"),
+                      ("--stats",)):
+            code, out, err = run_cli(str(self.csv), "--transpose",
+                                     *extra)
+            self.assertEqual(code, 2, msg=(extra, err))
+            self.assertIn("--transpose cannot be combined with", err)
+            self.assertEqual(out, "")
+
+    def test_transpose_unit(self):
+        self.assertEqual(
+            csv_to_json.transpose_rows(
+                [{"a": 1}, {"b": 2}], ["a", "b"]),
+            [{"column": "a", "row_1": 1, "row_2": None},
+             {"column": "b", "row_1": None, "row_2": 2}])
+        self.assertEqual(csv_to_json.transpose_rows([], ["a", "b"]),
+                         [{"column": "a"}, {"column": "b"}])
+        self.assertEqual(
+            csv_to_json.transpose_rows([{"a": 1}], []), [])
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_transpose_xlsx(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["name", "age"])
+        ws.append(["Ada", 36])
+        ws.append(["Grace", 28])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        self.assertEqual(self._json(path, "--transpose"), [
+            {"column": "name", "row_1": "Ada", "row_2": "Grace"},
+            {"column": "age", "row_1": 36, "row_2": 28},
+        ])
+        # Header-only sheet: columns still list, like CSV.
+        wb = openpyxl.Workbook()
+        wb.active.append(["name", "age"])
+        wb.save(path)
+        self.assertEqual(self._json(path, "--transpose"),
+                         [{"column": "name"}, {"column": "age"}])
+
+
+class HugeIntJsonTests(unittest.TestCase):
+    """--to-csv with an integer past Python's int<->str digit cap
+    (v1.14.0 fix): json.loads raised a bare ValueError, which
+    crashed with an uncaught traceback instead of a clean error."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_huge_int_rejected_cleanly(self):
+        for text in ('[{"a": ' + "1" * 5000 + "}]",
+                     '[{"a": -' + "9" * 5000 + "}]",
+                     '[{"a": {"b": ' + "1" * 5000 + "}}]"):
+            path = self.dir / "big.json"
+            path.write_text(text, encoding="utf-8")
+            code, out, err = run_cli(str(path), "--to-csv")
+            self.assertEqual(code, 1, msg=err)
+            self.assertIn("invalid JSON", err)
+            self.assertIn("5000 digits", err)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(out, "")
+
+    def test_large_but_convertible_int_still_works(self):
+        digits = "9" * 400
+        path = self.dir / "big.json"
+        path.write_text(f'[{{"a": {digits}}}]\n', encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["a", digits])
+
+
 if __name__ == "__main__":
     unittest.main()
