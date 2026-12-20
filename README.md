@@ -4,6 +4,26 @@ A small command-line tool that converts CSV to JSON and JSON back to
 CSV, with sensible type inference. It also reads Excel `.xlsx` files
 (needs the optional `openpyxl` package).
 
+## What's new in 1.15.0
+
+- `--pivot INDEX,COLUMN,VALUE` spreads a long table wide (each
+  distinct INDEX value becomes a row, each distinct COLUMN value a
+  column, missing combinations pad with `null`; a duplicate
+  (INDEX, COLUMN) pair is an error, exit 2 — never a silent
+  overwrite or aggregation) and `--unpivot ID[,ID...]` melts a
+  wide table long (ID columns kept, every other column becomes
+  `variable`/`value` rows, null cells included). Both work for
+  CSV, `.xlsx`, and `--to-csv`, and reshape mid-pipeline:
+  `--fill-missing`/`--filter`/`--sort-by` name the original
+  columns, while `--columns`/`--rename`/`--group-by`/`--dedupe`/
+  `--limit`/`--offset`/`--nested`/`--stats`/`--transpose` name
+  the reshaped ones. See "Pivot and unpivot" below.
+- Deep-nesting crash fix: a JSON value nested tens of thousands
+  of levels deep crashed `--to-csv` with an uncaught
+  `RecursionError` traceback, and `--nested` on a header with
+  thousands of dotted segments crashed the same way writing the
+  output. Both are clean errors now.
+
 ## What's new in 1.14.0
 
 - `--transpose` flips the final table (rows become columns, columns
@@ -230,8 +250,9 @@ their types (inferred, `--no-infer`, or native `.xlsx`/JSON types).
 
 Transpose runs **last** — after `--fill-missing`, `--filter`,
 `--sort-by`, `--columns`, `--rename`, `--dedupe`, and the
-`--limit`/`--offset` window — so every other flag names and shapes
-the original orientation, and only the surviving table is flipped
+`--limit`/`--offset` window (and after `--pivot`/`--unpivot`,
+whose reshaped table it flips) — so every other flag names and
+shapes the table being flipped, and only the surviving table is flipped
 (e.g. `--sort-by age --limit 3 --transpose` flips the three
 youngest rows). Ragged rows pad with `null` (empty in CSV output):
 a short CSV row, or a JSON row missing a key (the `--to-csv`
@@ -243,6 +264,65 @@ name (`{"column": "age"}`, or a `column`-only CSV): the header is
 data once transposed, so it is not dropped. `--transpose` cannot
 be combined with `--nested`, `--group-by`, or `--stats` (those
 outputs are not flat tables); that is a usage error.
+
+Pivot and unpivot (reshape long ↔ wide):
+
+```bash
+python csv_to_json.py wide.csv --unpivot city
+python csv_to_json.py wide.csv --unpivot city,country --limit 10
+python csv_to_json.py long.csv --pivot city,month,rain
+python csv_to_json.py long.json --to-csv --pivot city,month,rain
+```
+
+`--unpivot ID[,ID...]` melts a wide table into long form: the ID
+columns are kept as-is (in the order named) and every other column
+becomes rows of `{"variable": <column name>, "value": <cell>}` after
+the ID fields — one output row per input row per melted column,
+input rows in order, melted columns in header order. So
+`city,jan,feb` with `Paris,3,5` and `--unpivot city` becomes
+`{"city": "Paris", "variable": "jan", "value": 3}` and
+`{"city": "Paris", "variable": "feb", "value": 5}`. Null/empty
+cells melt too (a row with a `null` value), so nothing is silently
+dropped. At least one column must be left to melt, and an ID column
+literally named `variable` or `value` is an error (it would collide
+with the generated fields).
+
+`--pivot INDEX,COLUMN,VALUE` is the inverse: each distinct INDEX
+value becomes one output row (first-seen order, INDEX field first),
+each distinct COLUMN value becomes an output column (first-seen
+order), and the cell at their crossing holds that row's VALUE.
+COLUMN values are named by their rendered text, like `--group-by`
+keys (numbers by plain spelling, booleans as `true`/`false`,
+null/empty as `""`), and INDEX/COLUMN matching is by that rendered
+text too — `36` and `"36"` are the same row/column, with the output
+INDEX value keeping the first-seen original type. A missing
+(INDEX, COLUMN) combination pads with `null` (empty in CSV output);
+columns other than the three named are ignored. Two rows with the
+same (INDEX, COLUMN) pair cannot both fit one cell, so that is an
+error (exit 2), never a silent overwrite or aggregation — as is a
+COLUMN value that renders to the INDEX column's own name. INDEX,
+COLUMN, and VALUE must be three different columns.
+
+Both work for CSV, `.xlsx`, and `--to-csv`, values keep their types
+(inferred, `--no-infer`, or native `.xlsx`/JSON types), and they
+reshape the table **mid-pipeline**: `--fill-missing`, `--filter`,
+and `--sort-by` run first and name the original columns (so
+`--sort-by` on the pivot COLUMN orders the new columns, and on
+INDEX orders the new rows), while `--columns`, `--rename`,
+`--group-by`, `--dedupe`, `--limit`/`--offset`, `--nested`,
+`--stats`, and `--transpose` run afterwards and name the reshaped
+columns (so `--limit` counts melted/pivoted rows, `--rename` can
+rename `variable`/`value`, `--group-by variable` groups a melt,
+and `--stats` summarises the reshaped table). The usual conflicts
+among those later flags still apply (`--stats` with
+`--nested`/`--group-by`/`--transpose`, `--transpose` with
+`--nested`/`--group-by`); `--pivot` and `--unpivot` cannot be
+combined with each other. An unknown name in either spec is an
+error listing the available columns, even when no rows survive;
+with no surviving rows the output is `[]` (or a header-only CSV
+naming the reshaped columns — the ID columns plus
+`variable`/`value`, or just INDEX for `--pivot`, whose other
+columns come from the data).
 
 Summarise a file instead of converting it:
 
@@ -455,6 +535,8 @@ diff data.csv back.csv   # identical for plain values
 | `--fill-missing VALUE` | CSV → JSON: replace every empty cell with `VALUE`, inferred like a cell (`0` → number, `N/A` → string; literal with `--no-infer`). Runs before `--filter`/`--sort-by`/`--group-by`/`--columns`/`--rename`/`--nested`/`--stats`. Not valid with `--to-csv`. |
 | `--stats` | CSV → JSON: emit a row/column summary instead of the rows (row count; per column: type, non-null/null counts, distinct count, and min/max/mean for numeric columns). Applies after `--filter`/`--sort-by`/`--columns`/`--rename`/`--limit`/`--offset`, under the output column names. Not valid with `--to-csv`, `--nested`, `--group-by`, or `--transpose`. |
 | `--transpose` | Flip the final table: each original column becomes one output row `{"column": name, "row_1": ..., "row_2": ...}` (CSV/`.xlsx` → JSON) or one CSV line under a `column,row_1,row_2,...` header (`--to-csv`). Runs last, after `--fill-missing`/`--filter`/`--sort-by`/`--columns`/`--rename`/`--dedupe` and `--limit`/`--offset`; ragged rows pad with `null`/empty; with no surviving rows the output still lists one row per original column. Not valid with `--nested`, `--group-by`, or `--stats`. |
+| `--pivot INDEX,COLUMN,VALUE` | Spread a long table wide: distinct INDEX values become rows, distinct COLUMN values become columns (named by rendered text, like `--group-by` keys), crossing cells hold VALUE, missing combinations pad with `null`. A duplicate (INDEX, COLUMN) pair — or a COLUMN value colliding with the INDEX name — is an error (exit 2), never an overwrite/aggregation; other columns are ignored. Works for CSV, `.xlsx`, and `--to-csv`; reshapes mid-pipeline (`--fill-missing`/`--filter`/`--sort-by` name the original columns, `--columns`/`--rename`/`--group-by`/`--dedupe`/`--limit`/`--offset`/`--nested`/`--stats`/`--transpose` name the pivoted ones). Not valid with `--unpivot`. |
+| `--unpivot ID[,ID...]` | Melt a wide table long: keep the ID columns, turn every other column into `{"variable": name, "value": cell}` rows (null cells included). At least one column must be left to melt; an ID column named `variable`/`value` is an error. Works for CSV, `.xlsx`, and `--to-csv`; reshapes mid-pipeline like `--pivot`. Not valid with `--pivot`. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 
@@ -518,6 +600,19 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
   yourself (rename the original columns with `--rename` first if
   the `column` values need different names). Transposing twice
   does not restore the original table.
+- **`--pivot` never aggregates.** A duplicate (INDEX, COLUMN) pair
+  is an error (exit 2), even for byte-identical rows — filter the
+  input down to one row per pair or pick a finer INDEX. INDEX and
+  COLUMN values match as rendered text, so `36` and `"36"` merge
+  into one row/column (like `--group-by` keys), and columns other
+  than the three named are dropped. `--unpivot` likewise cannot
+  keep an ID column named `variable` or `value`.
+- **Extreme nesting is rejected, not crashed on.** A JSON value
+  nested tens of thousands of levels deep, or a `--nested` header
+  with thousands of dotted segments, exceeds Python's recursion
+  limit in the JSON decoder/encoder; both used to crash with an
+  uncaught `RecursionError` traceback and are clean errors now
+  (v1.15.0 fix). Ordinary nesting (hundreds of levels) is fine.
 - **UTF-8 only.** Input is read as UTF-8 (a BOM is tolerated). Other
   encodings (e.g. Latin-1, UTF-16) are not supported.
 - **Quoting follows Python's `csv` module** (RFC 4180 style). Exotic quoting

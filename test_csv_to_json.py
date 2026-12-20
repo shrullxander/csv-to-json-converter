@@ -2095,5 +2095,406 @@ class HugeIntJsonTests(unittest.TestCase):
         self.assertEqual(out.splitlines(), ["a", digits])
 
 
+class PivotUnpivotTests(unittest.TestCase):
+    """--pivot / --unpivot (v1.15.0): reshape long <-> wide.
+
+    --unpivot ID[,ID...] melts every non-ID column into
+    variable/value rows; --pivot INDEX,COLUMN,VALUE spreads long
+    rows wide (duplicate pairs are an error, exit 2). Both reshape
+    mid-pipeline: --fill-missing/--filter/--sort-by name the
+    original columns, --columns/--rename/--group-by/--dedupe/
+    --limit/--offset/--nested/--stats/--transpose name the
+    reshaped ones.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.wide = self.dir / "wide.csv"
+        self.wide.write_text(
+            "city,country,jan,feb\n"
+            "Paris,FR,3,5\n"
+            "Oslo,NO,9,\n",
+            encoding="utf-8")
+        self.long = self.dir / "long.csv"
+        self.long.write_text(
+            "city,month,rain\n"
+            "Paris,jan,3\n"
+            "Paris,feb,5\n"
+            "Oslo,jan,9\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _json(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def test_unpivot_basic_types_nulls_and_order(self):
+        rows = self._json(self.wide, "--unpivot", "city,country")
+        self.assertEqual(rows, [
+            {"city": "Paris", "country": "FR",
+             "variable": "jan", "value": 3},
+            {"city": "Paris", "country": "FR",
+             "variable": "feb", "value": 5},
+            {"city": "Oslo", "country": "NO",
+             "variable": "jan", "value": 9},
+            # Null cells melt too — nothing is silently dropped.
+            {"city": "Oslo", "country": "NO",
+             "variable": "feb", "value": None},
+        ])
+        # ID fields come in the order named, not header order.
+        rows = self._json(self.wide, "--unpivot", "country,city",
+                          "--limit", "1")
+        self.assertEqual(list(rows[0]),
+                         ["country", "city", "variable", "value"])
+
+    def test_pivot_basic_missing_cell_pads_null(self):
+        rows = self._json(self.long, "--pivot", "city,month,rain")
+        self.assertEqual(rows, [
+            {"city": "Paris", "jan": 3, "feb": 5},
+            {"city": "Oslo", "jan": 9, "feb": None},
+        ])
+        self.assertEqual([list(r) for r in rows],
+                         [["city", "jan", "feb"]] * 2)
+
+    def test_pivot_first_seen_order_and_sort_by_original(self):
+        path = self.dir / "order.csv"
+        path.write_text(
+            "city,month,rain\n"
+            "Oslo,feb,1\nParis,jan,3\nOslo,jan,9\nParis,feb,5\n",
+            encoding="utf-8")
+        rows = self._json(path, "--pivot", "city,month,rain")
+        self.assertEqual([r["city"] for r in rows], ["Oslo", "Paris"])
+        self.assertEqual(list(rows[0]), ["city", "feb", "jan"])
+        # --sort-by names the original columns: sorting by month
+        # orders the pivoted columns, by city the pivoted rows.
+        rows = self._json(path, "--pivot", "city,month,rain",
+                          "--sort-by", "month")
+        self.assertEqual(list(rows[0]), ["city", "feb", "jan"])
+        rows = self._json(path, "--pivot", "city,month,rain",
+                          "--sort-by", "city")
+        self.assertEqual([r["city"] for r in rows], ["Oslo", "Paris"])
+        self.assertEqual(rows[1], {"city": "Paris", "feb": 5, "jan": 3})
+
+    def test_pivot_types_and_text_keyed_merging(self):
+        # INDEX/COLUMN match as rendered text (36 == "36", true ==
+        # "true"); the output INDEX keeps the first-seen type and
+        # COLUMN values render as column names.
+        path = self.dir / "types.json"
+        path.write_text(
+            '[{"id": 36, "k": true, "v": 1},'
+            ' {"id": "36", "k": "x", "v": 2},'
+            ' {"id": 7, "k": "true", "v": 3},'
+            ' {"id": 7, "k": null, "v": 4}]\n',
+            encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--pivot", "id,k,v")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(),
+                         ["id,true,x,", "36,1,2,", "7,3,,4"])
+
+    def test_pivot_extra_columns_ignored(self):
+        path = self.dir / "extra.csv"
+        path.write_text(
+            "city,month,rain,note\nParis,jan,3,a\nParis,feb,5,b\n",
+            encoding="utf-8")
+        self.assertEqual(
+            self._json(path, "--pivot", "city,month,rain"),
+            [{"city": "Paris", "jan": 3, "feb": 5}])
+
+    def test_pivot_duplicate_pair_is_exit_2(self):
+        path = self.dir / "dup.csv"
+        # Even byte-identical rows duplicate the pair: no silent
+        # overwrite, no aggregation.
+        path.write_text(
+            "city,month,rain\nParis,jan,3\nParis,jan,3\n",
+            encoding="utf-8")
+        code, out, err = run_cli(str(path), "--pivot",
+                                 "city,month,rain")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("duplicate (city, month) pair", err)
+        self.assertEqual(out, "")
+
+    def test_pivot_column_value_colliding_with_index_is_exit_2(self):
+        path = self.dir / "clash.csv"
+        path.write_text("city,month,rain\nParis,city,3\n",
+                        encoding="utf-8")
+        code, out, err = run_cli(str(path), "--pivot",
+                                 "city,month,rain")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("collides with the index column name", err)
+        self.assertEqual(out, "")
+
+    def test_spec_errors(self):
+        # Malformed specs are usage errors (exit 2).
+        for extra in (("--pivot", "city,month"),
+                      ("--pivot", "city,month,rain,extra"),
+                      ("--pivot", "city,city,rain"),
+                      ("--pivot", "city,,rain"),
+                      ("--unpivot", "city,,country"),
+                      ("--unpivot", "city,city"),
+                      ("--pivot", "city,month,rain",
+                       "--unpivot", "city")):
+            code, out, err = run_cli(str(self.long), *extra)
+            self.assertEqual(code, 2, msg=(extra, err))
+            self.assertEqual(out, "")
+        # Unknown names error like --columns (exit 1), even when
+        # --filter empties the result.
+        for extra in (("--pivot", "city,month,nope"),
+                      ("--unpivot", "nope"),
+                      ("--pivot", "city,month,rain",
+                       "--filter", "city=Zed", "--columns", "nope"),
+                      ("--unpivot", "city", "--filter", "city=Zed",
+                       "--rename", "nope=x")):
+            code, out, err = run_cli(str(self.long), *extra)
+            self.assertEqual(code, 1, msg=(extra, err))
+            self.assertIn("unknown column", err)
+            self.assertEqual(out, "")
+
+    def test_unpivot_id_collisions_and_nothing_to_melt(self):
+        path = self.dir / "odd.csv"
+        path.write_text("value,jan\nx,3\n", encoding="utf-8")
+        code, _, err = run_cli(str(path), "--unpivot", "value")
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("collide with the generated", err)
+        code, _, err = run_cli(str(self.wide), "--unpivot",
+                               "city,country,jan,feb")
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("no column to melt", err)
+
+    def test_composes_with_filter_window_columns_rename(self):
+        # --filter names original columns; --limit counts melted
+        # rows; --columns/--rename name the melted columns.
+        rows = self._json(
+            self.wide, "--unpivot", "city",
+            "--filter", "country=FR", "--limit", "2",
+            "--columns", "variable,value",
+            "--rename", "variable=month")
+        self.assertEqual(rows, [{"month": "country", "value": "FR"},
+                                {"month": "jan", "value": 3}])
+        # --offset windows pivoted rows.
+        rows = self._json(self.long, "--pivot", "city,month,rain",
+                          "--offset", "1",
+                          "--columns", "feb,city",
+                          "--rename", "city=town")
+        self.assertEqual(rows, [{"feb": None, "town": "Oslo"}])
+
+    def test_composes_with_fill_missing_no_infer_dedupe(self):
+        rows = self._json(self.wide, "--unpivot", "city,country",
+                          "--fill-missing", "0", "--no-infer")
+        self.assertEqual(rows[-1]["value"], "0")
+        self.assertEqual(rows[0]["value"], "3")
+        # --dedupe sees the reshaped rows.
+        path = self.dir / "dupwide.csv"
+        path.write_text("city,jan\nParis,3\nParis,3\n",
+                        encoding="utf-8")
+        code, out, err = run_cli(str(path), "--unpivot", "city",
+                                 "--dedupe")
+        self.assertEqual(code, 0, msg=err)
+        self.assertIn("removed 1 duplicate", err)
+        self.assertEqual(json.loads(out),
+                         [{"city": "Paris", "variable": "jan",
+                           "value": 3}])
+
+    def test_composes_with_group_stats_transpose_nested(self):
+        grouped = self._json(self.wide, "--unpivot", "city",
+                             "--group-by", "variable",
+                             "--columns", "city,value")
+        self.assertEqual(list(grouped),
+                         ["country", "jan", "feb"])
+        self.assertEqual(grouped["jan"],
+                         [{"city": "Paris", "value": 3},
+                          {"city": "Oslo", "value": 9}])
+        stats = self._json(self.long, "--pivot", "city,month,rain",
+                           "--stats")
+        self.assertEqual(stats["rows"], 2)
+        self.assertEqual(stats["columns"]["feb"],
+                         {"type": "number", "count": 1, "null": 1,
+                          "distinct": 1, "min": 5, "max": 5,
+                          "mean": 5.0})
+        rows = self._json(self.long, "--pivot", "city,month,rain",
+                          "--transpose")
+        self.assertEqual(rows, [
+            {"column": "city", "row_1": "Paris", "row_2": "Oslo"},
+            {"column": "jan", "row_1": 3, "row_2": 9},
+            {"column": "feb", "row_1": 5, "row_2": None},
+        ])
+        # --nested nests reshaped names (a dotted ID column).
+        path = self.dir / "dotted.csv"
+        path.write_text("user.name,jan\nAda,3\n", encoding="utf-8")
+        self.assertEqual(
+            self._json(path, "--unpivot", "user.name", "--nested"),
+            [{"user": {"name": "Ada"}, "variable": "jan",
+              "value": 3}])
+
+    def test_empty_results(self):
+        header_only = self.dir / "header.csv"
+        header_only.write_text("city,jan,feb\n", encoding="utf-8")
+        self.assertEqual(self._json(header_only, "--unpivot", "city"),
+                         [])
+        long_header = self.dir / "longheader.csv"
+        long_header.write_text("city,month,rain\n", encoding="utf-8")
+        self.assertEqual(
+            self._json(long_header, "--pivot", "city,month,rain"),
+            [])
+        # Reshaped columns are known with zero rows: --stats names
+        # them (all-zero counts) and --transpose lists them.
+        stats = self._json(header_only, "--unpivot", "city",
+                           "--stats")
+        self.assertEqual(list(stats["columns"]),
+                         ["city", "variable", "value"])
+        self.assertEqual(stats["rows"], 0)
+        self.assertEqual(
+            self._json(header_only, "--unpivot", "city",
+                       "--transpose"),
+            [{"column": "city"}, {"column": "variable"},
+             {"column": "value"}])
+        self.assertEqual(
+            self._json(long_header, "--pivot", "city,month,rain",
+                       "--transpose"),
+            [{"column": "city"}])
+
+    def test_to_csv_pivot_unpivot_and_empty_window(self):
+        path = self.dir / "wide.json"
+        path.write_text(
+            '[{"city": "Paris", "jan": 3, "feb": 5},'
+            ' {"city": "Oslo", "jan": 9}]\n',
+            encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--unpivot", "city")
+        self.assertEqual(code, 0, msg=err)
+        # Ragged JSON keys melt as empty cells.
+        self.assertEqual(out.splitlines(), [
+            "city,variable,value",
+            "Paris,jan,3", "Paris,feb,5",
+            "Oslo,jan,9", "Oslo,feb,",
+        ])
+        # A reshaped table's columns are known with zero rows, so
+        # --limit 0 still writes the header (unlike plain --to-csv).
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--unpivot", "city", "--limit", "0")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["city,variable,value"])
+        long_json = self.dir / "long.json"
+        long_json.write_text(
+            '[{"city": "Paris", "month": "jan", "rain": 3}]\n',
+            encoding="utf-8")
+        code, out, err = run_cli(str(long_json), "--to-csv",
+                                 "--pivot", "city,month,rain",
+                                 "--limit", "0")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["city,jan"])
+        code, out, err = run_cli(str(long_json), "--to-csv",
+                                 "--pivot", "city,month,rain",
+                                 "--filter", "city=Zed")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["city"])
+
+    def test_round_trip_unpivot_then_pivot(self):
+        melted, columns = csv_to_json.unpivot_rows(
+            [{"city": "Paris", "jan": 3, "feb": 5},
+             {"city": "Oslo", "jan": 9, "feb": None}],
+            ["city", "jan", "feb"], ["city"])
+        self.assertEqual(columns, ["city", "variable", "value"])
+        pivoted, columns = csv_to_json.pivot_rows(
+            melted, "city", "variable", "value")
+        self.assertEqual(columns, ["city", "jan", "feb"])
+        self.assertEqual(pivoted, [
+            {"city": "Paris", "jan": 3, "feb": 5},
+            {"city": "Oslo", "jan": 9, "feb": None},
+        ])
+        self.assertEqual(csv_to_json.pivot_rows([], "a", "b", "c"),
+                         ([], ["a"]))
+        self.assertEqual(
+            csv_to_json.unpivot_rows([], ["a", "b"], ["a"]),
+            ([], ["a", "variable", "value"]))
+        with self.assertRaises(csv_to_json.PivotConflictError):
+            csv_to_json.pivot_rows(
+                [{"a": 1, "b": 2, "c": 3}, {"a": 1, "b": 2, "c": 4}],
+                "a", "b", "c")
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_xlsx_pivot_unpivot(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["city", "jan", "feb"])
+        ws.append(["Paris", 3, 5])
+        ws.append(["Oslo", 9, None])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        self.assertEqual(self._json(path, "--unpivot", "city"), [
+            {"city": "Paris", "variable": "jan", "value": 3},
+            {"city": "Paris", "variable": "feb", "value": 5},
+            {"city": "Oslo", "variable": "jan", "value": 9},
+            {"city": "Oslo", "variable": "feb", "value": None},
+        ])
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["city", "month", "rain"])
+        ws.append(["Paris", "jan", 3])
+        ws.append(["Oslo", "jan", 9])
+        wb.save(path)
+        self.assertEqual(
+            self._json(path, "--pivot", "city,month,rain"),
+            [{"city": "Paris", "jan": 3},
+             {"city": "Oslo", "jan": 9}])
+
+
+class DeepNestingTests(unittest.TestCase):
+    """Deeply nested input/output (v1.15.0 fix): a JSON value
+    nested tens of thousands of levels deep crashed --to-csv with
+    an uncaught RecursionError traceback from json.loads, and
+    --nested on a header with thousands of dotted segments crashed
+    the same way in json.dumps. Both are clean errors now."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_deep_json_rejected_cleanly(self):
+        path = self.dir / "deep.json"
+        path.write_text('[{"a": ' + "[" * 20000 + "1" + "]" * 20000
+                        + "}]", encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv")
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("nested too deeply", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_deep_nested_header_rejected_cleanly(self):
+        path = self.dir / "deep.csv"
+        path.write_text(".".join(["a"] * 5000) + "\n1\n",
+                        encoding="utf-8")
+        code, out, err = run_cli(str(path), "--nested")
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("nested too deeply", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_moderate_nesting_still_works(self):
+        path = self.dir / "ok.csv"
+        path.write_text(".".join(["a"] * 100) + "\n1\n",
+                        encoding="utf-8")
+        code, out, err = run_cli(str(path), "--nested",
+                                 "--indent", "0")
+        self.assertEqual(code, 0, msg=err)
+        value = json.loads(out)[0]
+        for _ in range(99):
+            value = value["a"]
+        self.assertEqual(value, {"a": 1})
+        path = self.dir / "ok.json"
+        path.write_text('[{"a": ' + "[" * 100 + "1" + "]" * 100
+                        + "}]", encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines()[0], "a")
+
+
 if __name__ == "__main__":
     unittest.main()

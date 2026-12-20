@@ -9,13 +9,19 @@ Usage:
                             [--rename OLD=NEW,... ...] [--sort-by COLUMN]
                             [--group-by COLUMN] [--stats]
                             [--fill-missing VALUE] [--dedupe] [--transpose]
+                            [--pivot INDEX,COLUMN,VALUE]
+                            [--unpivot ID[,ID...]]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...] [--transpose]
+                            [--pivot INDEX,COLUMN,VALUE]
+                            [--unpivot ID[,ID...]]
     python csv_to_json.py input.json --to-csv [--out output.csv]
                             [--delimiter C] [--limit N] [--offset N]
                             [--filter COL=VALUE ...] [--sort-by COLUMN]
                             [--dedupe] [--transpose]
+                            [--pivot INDEX,COLUMN,VALUE]
+                            [--unpivot ID[,ID...]]
 
 CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
 the file when --delimiter is omitted; --delimiter overrides the guess.
@@ -143,6 +149,52 @@ transposed, so it is not dropped. --transpose cannot be combined
 with --nested, --group-by, or --stats (those outputs are not flat
 tables); that is a usage error.
 
+--unpivot ID[,ID...] melts a wide table into long form: the named
+ID columns are kept as-is (in the order named) and every other
+column becomes rows of {"variable": <column name>, "value": <cell>}
+appended after the ID fields — one output row per input row per
+melted column, input rows in order and melted columns in header
+order. Null/empty cells melt too (a row with a null "value"), so
+no data is silently dropped. At least one column must be left to
+melt, and an ID column literally named "variable" or "value" is an
+error (it would collide with the generated fields).
+
+--pivot INDEX,COLUMN,VALUE is the inverse: it spreads a long table
+wide. Each distinct INDEX value becomes one output row (first-seen
+order, the INDEX field first), each distinct COLUMN value becomes
+an output column (first-seen order, named by the value rendered as
+text like --group-by keys: numbers by plain spelling, booleans as
+"true"/"false", null/empty as ""), and the cell at their crossing
+holds that row's VALUE. A missing (INDEX, COLUMN) combination pads
+with null (empty in CSV output). INDEX and COLUMN values are
+matched as rendered text, so 36 and "36" are the same row/column
+(the output INDEX value keeps the first-seen original type);
+columns other than the three named are ignored. Two rows with the
+same (INDEX, COLUMN) pair cannot both fit one cell, so that is an
+error (exit 2), never a silent overwrite or aggregation — as is a
+COLUMN value that renders to the INDEX column's own name, which
+would collide with the INDEX field. INDEX, COLUMN, and VALUE must
+be three different columns.
+
+Both work for CSV, .xlsx, and --to-csv input, and values keep
+their types (inferred, --no-infer, or native .xlsx / JSON types).
+They reshape the table in the middle of the pipeline: --fill-
+missing, --filter, and --sort-by run first and name the original
+columns (so --sort-by on the pivot COLUMN orders the new columns,
+and on INDEX orders the new rows), while --columns, --rename,
+--group-by, --dedupe, --limit/--offset, --nested, --stats, and
+--transpose run afterwards and name the reshaped columns (so
+--limit counts melted/pivoted rows, --rename can rename
+"variable"/"value", and --stats summarises the reshaped table).
+The usual conflicts among those later flags still apply
+(--stats with --nested/--group-by/--transpose, --transpose with
+--nested/--group-by). --pivot and --unpivot cannot be combined
+with each other. An unknown name in either spec is an error
+listing the available columns, even when no rows survive; with no
+surviving rows the output is [] (or a header-only CSV naming the
+reshaped columns: the ID columns plus "variable"/"value", or just
+INDEX for --pivot, whose other columns come from the data).
+
 --stats replaces the row output with a summary of the rows that
 would have been output: {"rows": N, "columns": {name: {...}}}, one
 entry per column (in output order) with its type ("string",
@@ -193,7 +245,7 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -204,6 +256,14 @@ _FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
 
 class ConversionError(Exception):
     """A clean, user-facing error (bad input, malformed row, ...)."""
+
+
+class PivotConflictError(ConversionError):
+    """A --pivot shape conflict in the data (a duplicate
+    (INDEX, COLUMN) pair, or a COLUMN value colliding with the
+    INDEX field name). Reported like a usage error (exit 2): the
+    requested pivot cannot represent the table as specified, and
+    silently overwriting or aggregating a cell would lose data."""
 
 
 def infer_value(raw: str | None):
@@ -559,6 +619,139 @@ def transpose_rows(rows: list[dict], columns: list[str]) -> list[dict]:
             for i, row in enumerate(rows, start=1)}}
         for column in columns
     ]
+
+
+def _validate_unpivot(id_columns: list[str],
+                      available: list[str]) -> None:
+    """Reject an --unpivot spec that cannot be applied to *available*.
+
+    Unknown ID names error like --columns (naming the available
+    columns); an ID column literally named "variable" or "value"
+    would collide with the generated fields; and at least one
+    column must be left over to melt. Callers validate against the
+    header / JSON keys, so a bad spec errors even when no rows
+    survive --filter.
+    """
+    unknown = [c for c in id_columns if c not in available]
+    if unknown:
+        raise ConversionError(
+            "--unpivot names unknown column(s): " + ", ".join(unknown)
+            + "; available columns: " + ", ".join(available)
+        )
+    clash = [c for c in id_columns if c in ("variable", "value")]
+    if clash:
+        raise ConversionError(
+            "--unpivot ID column(s) " + ", ".join(clash)
+            + " would collide with the generated \"variable\"/\"value\" "
+            "fields; rename the column in the input first"
+        )
+    if len(id_columns) >= len(available):
+        raise ConversionError(
+            "--unpivot leaves no column to melt: every column is an "
+            "ID column (" + ", ".join(id_columns) + ")"
+        )
+
+
+def unpivot_rows(rows: list[dict], columns: list[str],
+                 id_columns: list[str]) -> tuple[list[dict], list[str]]:
+    """Melt a wide table into long form (--unpivot ID[,ID...]).
+
+    ``[{"city": "Paris", "jan": 3, "feb": 5}]`` with columns
+    ``["city", "jan", "feb"]`` and ID columns ``["city"]`` becomes
+    ``[{"city": "Paris", "variable": "jan", "value": 3},
+    {"city": "Paris", "variable": "feb", "value": 5}]``. ID fields
+    come first, in the order named; melted columns follow *columns*
+    order; output rows are grouped by input row. Null/empty cells
+    melt too, so nothing is silently dropped. Returns
+    ``(rows, output_columns)`` — the output columns are known even
+    for empty *rows* (ID columns plus "variable"/"value"), which
+    --columns/--rename/--stats/--transpose validation relies on.
+    Callers validate the spec first with _validate_unpivot().
+    """
+    value_columns = [c for c in columns if c not in id_columns]
+    melted = [
+        {**{c: row.get(c) for c in id_columns},
+         "variable": column, "value": row.get(column)}
+        for row in rows
+        for column in value_columns
+    ]
+    return melted, [*id_columns, "variable", "value"]
+
+
+def _validate_pivot(spec: tuple[str, str, str],
+                    available: list[str]) -> None:
+    """Reject a --pivot spec naming a column that does not exist,
+    like _validate_columns for --columns. Callers validate against
+    the header / JSON keys, so a bad spec errors even when no rows
+    survive --filter."""
+    unknown = [c for c in spec if c not in available]
+    if unknown:
+        raise ConversionError(
+            "--pivot names unknown column(s): " + ", ".join(unknown)
+            + "; available columns: " + ", ".join(available)
+        )
+
+
+def pivot_rows(rows: list[dict], index: str, column: str,
+               value: str) -> tuple[list[dict], list[str]]:
+    """Spread a long table wide (--pivot INDEX,COLUMN,VALUE).
+
+    ``[{"city": "Paris", "month": "jan", "rain": 3},
+    {"city": "Paris", "month": "feb", "rain": 5}]`` pivoted on
+    ``city,month,rain`` becomes ``[{"city": "Paris", "jan": 3,
+    "feb": 5}]``. Distinct INDEX values become rows and distinct
+    COLUMN values become columns, both in first-seen order; a
+    missing combination pads with None. INDEX/COLUMN matching is by
+    rendered text (see _group_key), so 36 and "36" land in the same
+    row/column — the output INDEX value keeps the first-seen
+    original, and a COLUMN value's rendered text is its column
+    name. Columns other than the three named are ignored. Returns
+    ``(rows, output_columns)``; empty *rows* pivots to
+    ``([], [index])`` since the other columns come from the data.
+
+    Raises PivotConflictError (exit 2) when two rows share an
+    (INDEX, COLUMN) pair — one cell cannot hold both values, and
+    overwriting or aggregating would silently lose one — or when a
+    COLUMN value renders to the INDEX column's own name, which
+    would collide with the INDEX field. Callers validate the spec
+    first with _validate_pivot().
+    """
+    index_order: list[str] = []
+    index_values: dict = {}
+    column_order: list[str] = []
+    seen_columns: set[str] = set()
+    cells: dict[tuple[str, str], object] = {}
+    for row in rows:
+        index_key = _group_key(row.get(index))
+        column_key = _group_key(row.get(column))
+        if column_key == index:
+            raise PivotConflictError(
+                f"--pivot column value {column_key!r} collides with "
+                f"the index column name {index!r}; the pivoted "
+                "table cannot hold both"
+            )
+        if index_key not in index_values:
+            index_values[index_key] = row.get(index)
+            index_order.append(index_key)
+        if column_key not in seen_columns:
+            seen_columns.add(column_key)
+            column_order.append(column_key)
+        cell = (index_key, column_key)
+        if cell in cells:
+            raise PivotConflictError(
+                f"--pivot duplicate ({index}, {column}) pair "
+                f"({index_key!r}, {column_key!r}): two rows would "
+                "land in the same cell; filter the input down to "
+                "one row per pair, or pick a finer index"
+            )
+        cells[cell] = row.get(value)
+    pivoted = [
+        {index: index_values[index_key],
+         **{column_key: cells.get((index_key, column_key))
+            for column_key in column_order}}
+        for index_key in index_order
+    ]
+    return pivoted, [index, *column_order]
 
 
 def _json_type_name(value) -> str:
@@ -1025,7 +1218,18 @@ def apply_window(rows: list[dict], offset: int, limit: int | None) -> list[dict]
 
 
 def write_json(rows: list[dict] | dict, out: Path | None, indent: int) -> None:
-    text = json.dumps(rows, indent=indent, ensure_ascii=False) + "\n"
+    try:
+        text = json.dumps(rows, indent=indent, ensure_ascii=False) + "\n"
+    except RecursionError:
+        # --nested on a header with thousands of dotted segments
+        # builds an object nested deeper than the (indented) JSON
+        # encoder can recurse; it used to crash with an uncaught
+        # traceback instead of the clean error every other bad
+        # input gets (v1.15.0 fix).
+        raise ConversionError(
+            "output is nested too deeply to write as JSON "
+            "(--nested header with too many dotted segments)"
+        ) from None
     if out is None:
         sys.stdout.write(text)
     else:
@@ -1093,6 +1297,14 @@ def read_json(path: Path) -> list[dict]:
                           parse_float=_parse_float, parse_int=_parse_int)
     except json.JSONDecodeError as exc:
         raise ConversionError(f"invalid JSON: {exc}") from exc
+    except RecursionError:
+        # A value nested tens of thousands of levels deep exceeds
+        # the JSON decoder's recursion limit; it used to crash with
+        # an uncaught traceback instead of the clean error every
+        # other bad input gets (v1.15.0 fix).
+        raise ConversionError(
+            "invalid JSON: value is nested too deeply to read"
+        ) from None
     if not isinstance(data, list):
         raise ConversionError(
             "JSON input must be a top-level array of objects, "
@@ -1303,6 +1515,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "valid with --nested, --group-by, or --stats",
     )
     parser.add_argument(
+        "--pivot", metavar="INDEX,COLUMN,VALUE", default=None,
+        help="spread a long table wide: each distinct INDEX value "
+             "becomes a row, each distinct COLUMN value becomes a "
+             "column (named by its rendered text, like --group-by "
+             "keys), and the crossing cell holds VALUE; missing "
+             "combinations pad with null; a duplicate (INDEX, "
+             "COLUMN) pair is an error (exit 2), never an overwrite "
+             "or aggregation; other columns are ignored; works for "
+             "CSV, .xlsx, and --to-csv; reshapes mid-pipeline: "
+             "--fill-missing/--filter/--sort-by name the original "
+             "columns, --columns/--rename/--group-by/--dedupe/"
+             "--limit/--offset/--nested/--stats/--transpose name "
+             "the pivoted columns; cannot combine with --unpivot",
+    )
+    parser.add_argument(
+        "--unpivot", metavar="ID[,ID...]", default=None,
+        help="melt a wide table long: keep the named ID columns "
+             "and turn every other column into "
+             "{\"variable\": name, \"value\": cell} rows (one per "
+             "input row per melted column, null cells included); "
+             "at least one column must be left to melt, and an ID "
+             "column named \"variable\" or \"value\" is an error; "
+             "works for CSV, .xlsx, and --to-csv; reshapes "
+             "mid-pipeline like --pivot (earlier flags name the "
+             "original columns, later flags the melted ones); "
+             "cannot combine with --pivot",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -1352,6 +1592,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.transpose and args.stats:
         parser.error("--transpose cannot be combined with --stats "
                      "(stats summarise the table; transpose flips it)")
+    if args.pivot is not None and args.unpivot is not None:
+        parser.error("--pivot cannot be combined with --unpivot "
+                     "(one reshapes long to wide, the other wide "
+                     "to long; pick one)")
+    if args.pivot is not None:
+        spec = [c.strip() for c in args.pivot.split(",")]
+        if len(spec) != 3 or any(c == "" for c in spec):
+            parser.error("--pivot needs INDEX,COLUMN,VALUE "
+                         f"(got {args.pivot!r})")
+        if len(set(spec)) != 3:
+            parser.error("--pivot INDEX, COLUMN, and VALUE must be "
+                         f"three different columns (got {args.pivot!r})")
+        args.pivot = tuple(spec)
+    if args.unpivot is not None:
+        id_columns = [c.strip() for c in args.unpivot.split(",")]
+        if any(c == "" for c in id_columns):
+            parser.error("--unpivot must not contain empty names "
+                         "(got empty item in "
+                         f"{args.unpivot!r}; separate ID columns "
+                         "with commas)")
+        if len(set(id_columns)) != len(id_columns):
+            dupes = sorted({c for c in id_columns
+                            if id_columns.count(c) > 1})
+            parser.error("--unpivot names ID column(s) twice: "
+                         + ", ".join(dupes))
+        args.unpivot = id_columns
     if args.to_csv and args.no_infer:
         # --no-infer controls CSV cell type inference, which --to-csv
         # never does (its values already have JSON types); it used to
@@ -1449,26 +1715,45 @@ def main(argv: list[str] | None = None) -> int:
                 # need not be output.
                 _validate_sort_by(args.sort_by, available)
                 rows = sort_rows(rows, args.sort_by)
+            # --pivot/--unpivot reshape mid-pipeline: --filter and
+            # --sort-by above named the original keys, everything
+            # below (--columns/--rename/--dedupe/window/--transpose)
+            # names the reshaped columns. The spec is validated
+            # against every key seen, so an unknown name errors
+            # even when --filter emptied the rows.
+            reshaped_columns = available
+            if args.pivot is not None:
+                _validate_pivot(args.pivot, available)
+                rows, reshaped_columns = pivot_rows(rows, *args.pivot)
+            elif args.unpivot is not None:
+                _validate_unpivot(args.unpivot, available)
+                rows, reshaped_columns = unpivot_rows(
+                    rows, available, args.unpivot)
             if args.columns is not None:
-                _validate_columns(args.columns, available)
+                _validate_columns(args.columns, reshaped_columns)
                 rows = select_columns(rows, args.columns)
-            fieldnames = args.columns
             # The output columns in order, known even if no rows
-            # survive: --columns when given, else every key seen
-            # (first-appearance order, so ragged JSON rows transpose
-            # with null/empty padding). --transpose needs this list;
-            # the plain path keeps fieldnames=None so an empty
-            # window without --columns still writes nothing.
+            # survive: --columns when given, else the reshaped
+            # columns (or every key seen, first-appearance order,
+            # so ragged JSON rows transpose with null/empty
+            # padding). --transpose needs this list; the plain path
+            # keeps fieldnames=None so an empty window without
+            # --columns still writes nothing — but a reshaped
+            # table's columns are known even with zero rows, so
+            # its header is written like the --columns case.
             output_columns = (args.columns if args.columns is not None
-                              else available)
+                              else reshaped_columns)
+            fieldnames = (output_columns
+                          if args.pivot is not None
+                          or args.unpivot is not None
+                          else args.columns)
             if args.rename is not None:
                 # Validation uses the columns actually being output
-                # (--columns when given, else every key seen), so a
-                # rename of a dropped column is an error, not a silent
-                # no-op — same rule as --columns/--filter.
-                validate_rename(args.rename,
-                                args.columns if args.columns is not None
-                                else available)
+                # (--columns when given, else the reshaped columns
+                # or every key seen), so a rename of a dropped
+                # column is an error, not a silent no-op — same
+                # rule as --columns/--filter.
+                validate_rename(args.rename, output_columns)
                 rows = rename_rows(rows, args.rename)
                 rename = dict(args.rename)
                 output_columns = [rename.get(c, c)
@@ -1496,18 +1781,31 @@ def main(argv: list[str] | None = None) -> int:
                 write_csv(rows, out_path, args.delimiter or ",",
                           fieldnames=fieldnames)
         else:
+            # With --pivot/--unpivot, --columns/--rename/--group-by
+            # name the reshaped columns, not the header, so their
+            # validation is deferred until after the reshape below
+            # (the readers would reject e.g. --columns variable
+            # against the original header). --filter/--sort-by keep
+            # naming the original columns and are validated by the
+            # readers as usual.
+            reshaping = (args.pivot is not None
+                         or args.unpivot is not None)
             if in_path.suffix.lower() == ".xlsx":
                 rows, header = _read_xlsx_table(
                     in_path, args.sheet, infer=not args.no_infer,
-                    columns=args.columns, filters=args.filters,
-                    sort_by=args.sort_by, group_by=args.group_by,
-                    rename=args.rename)
+                    columns=None if reshaping else args.columns,
+                    filters=args.filters,
+                    sort_by=args.sort_by,
+                    group_by=None if reshaping else args.group_by,
+                    rename=None if reshaping else args.rename)
             else:
                 rows, header = _read_csv_table(
                     in_path, args.delimiter, infer=not args.no_infer,
-                    columns=args.columns, filters=args.filters,
-                    sort_by=args.sort_by, group_by=args.group_by,
-                    rename=args.rename)
+                    columns=None if reshaping else args.columns,
+                    filters=args.filters,
+                    sort_by=args.sort_by,
+                    group_by=None if reshaping else args.group_by,
+                    rename=None if reshaping else args.rename)
             if args.fill_missing is not None:
                 # Filling runs first, right after reading: the fill
                 # value is inferred like a cell (or kept literal
@@ -1531,11 +1829,28 @@ def main(argv: list[str] | None = None) -> int:
                 if rows:
                     _validate_sort_by(args.sort_by, list(rows[0].keys()))
                 rows = sort_rows(rows, args.sort_by)
+            # --pivot/--unpivot reshape here, mid-pipeline:
+            # --fill-missing/--filter/--sort-by above named the
+            # original columns, everything below (--group-by,
+            # --columns, --rename, --dedupe, the window, --nested,
+            # --stats, --transpose) names the reshaped columns.
+            # The spec is validated against the header, so an
+            # unknown name errors even when no rows survive.
+            reshaped_columns = header
+            if args.pivot is not None:
+                _validate_pivot(args.pivot, header)
+                rows, reshaped_columns = pivot_rows(rows, *args.pivot)
+            elif args.unpivot is not None:
+                _validate_unpivot(args.unpivot, header)
+                rows, reshaped_columns = unpivot_rows(
+                    rows, header, args.unpivot)
             group_keys: list[str] | None = None
             if args.group_by is not None:
                 # Grouping applies to the flat rows, after --filter
-                # and --sort-by and before --columns/--rename/--nested
-                # — so the name is the flat header (like --filter and
+                # and --sort-by (and after --pivot/--unpivot, whose
+                # reshaped columns it then names) and before
+                # --columns/--rename/--nested — so without a reshape
+                # the name is the flat header (like --filter and
                 # --sort-by) and the group column need not be output.
                 # The keys are captured now because --columns/--rename
                 # may drop or rename the group column afterwards; the
@@ -1547,27 +1862,43 @@ def main(argv: list[str] | None = None) -> int:
                 # when --columns drops the group column — validating
                 # against --columns here used to falsely report that
                 # column as unknown.
-                if rows:
-                    _validate_group_by(args.group_by, list(rows[0].keys()))
+                # Validate against the (possibly reshaped) column
+                # list, not the surviving rows: with --pivot/
+                # --unpivot the name is a reshaped column and the
+                # reader never saw it, and an unknown name must
+                # error even when no rows survive. Without a
+                # reshape reshaped_columns is the header, which the
+                # reader already validated against.
+                _validate_group_by(args.group_by, reshaped_columns)
                 group_keys = [_group_key(row.get(args.group_by))
                               for row in rows]
             if args.columns is not None:
                 # Selection applies to the flat rows, before --nested
-                # turns dot-notation headers into objects.
+                # turns dot-notation headers into objects. With
+                # --pivot/--unpivot the names are reshaped columns
+                # (validated here, since the reader was not given
+                # them); without, the reader already validated
+                # against the header and this is the same check.
+                _validate_columns(args.columns, reshaped_columns)
                 rows = select_columns(rows, args.columns)
+            # The output columns in order, known even if no rows
+            # survive (--transpose/--stats below rely on it).
+            output_columns = (args.columns if args.columns is not None
+                              else reshaped_columns)
             if args.rename is not None:
                 # Renaming applies to the flat rows, after --filter and
-                # --columns (which use the original names) and before
+                # --columns (which use the original names — or the
+                # reshaped names with --pivot/--unpivot) and before
                 # --nested (so a renamed key nests like any header).
-                # The mapping was already validated against the header
-                # (or --columns) in the reader, so an unknown name
-                # errors even when no rows survive; the checks here
-                # re-validate against the surviving shape.
-                if rows:
-                    validate_rename(args.rename, list(rows[0].keys()))
-                elif args.columns is not None:
-                    validate_rename(args.rename, args.columns)
+                # Validating against output_columns (known even
+                # with zero rows) means an unknown name errors on
+                # an empty result too, like the reader-side check
+                # it replaces for the reshaped case.
+                validate_rename(args.rename, output_columns)
                 rows = rename_rows(rows, args.rename)
+                rename = dict(args.rename)
+                output_columns = [rename.get(c, c)
+                                  for c in output_columns]
             deduped = 0
             if args.dedupe:
                 # Dedupe sees the output shape: after --fill-missing,
@@ -1587,19 +1918,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.transpose:
                 # Flip last (--nested/--group-by/--stats are usage
                 # errors with --transpose, so group_keys is None
-                # here). With surviving rows their keys are the
-                # output columns; with none, fall back to the
-                # selected/renamed header so the column names still
-                # transpose to one {"column": name} row each instead
-                # of vanishing into [].
-                if rows:
-                    columns = list(rows[0].keys())
-                else:
-                    rename = dict(args.rename or [])
-                    columns = [rename.get(c, c) for c in
-                               (args.columns if args.columns is not None
-                                else header)]
-                write_json(transpose_rows(rows, columns),
+                # here). output_columns is known even with no
+                # surviving rows (selected/renamed header, or the
+                # reshaped columns with --pivot/--unpivot), so the
+                # column names still transpose to one
+                # {"column": name} row each instead of vanishing
+                # into [].
+                write_json(transpose_rows(rows, output_columns),
                            out_path, args.indent)
             elif group_keys is not None:
                 if args.nested:
@@ -1611,21 +1936,21 @@ def main(argv: list[str] | None = None) -> int:
             elif args.stats:
                 # Summarise the rows that would have been output
                 # (after --filter/--sort-by/--columns/--rename and
-                # the --limit/--offset window), under their output
-                # names. With no rows left and no --columns there
-                # is nothing to name, so the columns map is empty;
-                # with --columns the selected names are still
-                # summarised (all counts zero).
+                # the --limit/--offset window — and after
+                # --pivot/--unpivot, whose reshaped table is what
+                # gets summarised), under their output names. With
+                # no rows left and no --columns there is nothing
+                # to name, so the columns map is empty; with
+                # --columns (or a reshape, whose columns are known
+                # even with zero rows) the names are still
+                # summarised, all counts zero.
                 if rows:
                     columns = list(rows[0].keys())
-                elif args.columns is not None:
-                    # --rename already validated against
-                    # --columns above; apply it here too, or an
-                    # empty result summarised the pre-rename
+                elif args.columns is not None or reshaping:
+                    # output_columns already has --rename applied,
+                    # or an empty result summarised the pre-rename
                     # names while a non-empty one used the new.
-                    rename = dict(args.rename or [])
-                    columns = [rename.get(c, c)
-                               for c in args.columns]
+                    columns = output_columns
                 else:
                     columns = []
                 write_json(compute_stats(
@@ -1636,6 +1961,12 @@ def main(argv: list[str] | None = None) -> int:
                 if args.nested:
                     rows = nest_rows(rows)
                 write_json(rows, out_path, args.indent)
+    except PivotConflictError as exc:
+        # A duplicate (INDEX, COLUMN) pair / index-name collision:
+        # the requested pivot cannot represent the table, reported
+        # as a usage error (exit 2) like other flag-shape problems.
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except ConversionError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
