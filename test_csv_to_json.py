@@ -2443,6 +2443,389 @@ class PivotUnpivotTests(unittest.TestCase):
              {"city": "Oslo", "jan": 9}])
 
 
+class AggregateRollingTests(unittest.TestCase):
+    """--aggregate / --rolling (v1.16.0): collapse to aggregates
+    (optionally per --group-by group, flat rows) and append
+    trailing-window columns. Both repeatable, work for CSV,
+    .xlsx, and --to-csv, run after --pivot/--unpivot, and
+    validate columns/funcs as usage errors (exit 2). Plus the
+    v1.16.0 --sort-by fix: an empty string sorts with null,
+    first, as documented."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.sales = self.dir / "sales.csv"
+        self.sales.write_text(
+            "city,amount,note\n"
+            "Paris,10,a\nParis,,b\nOslo,5,c\nParis,20,d\nOslo,7,e\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _json(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def test_aggregate_no_group_all_funcs(self):
+        rows = self._json(
+            self.sales,
+            "--aggregate", "amount:sum", "--aggregate", "amount:avg",
+            "--aggregate", "amount:min", "--aggregate", "amount:max",
+            "--aggregate", "amount:count",
+            "--aggregate", "note:count")
+        # Empty amount is skipped by sum/avg/min/max and by count;
+        # note:count counts every non-empty cell.
+        self.assertEqual(rows, [{
+            "amount_sum": 42, "amount_avg": 10.5, "amount_min": 5,
+            "amount_max": 20, "amount_count": 4, "note_count": 5}])
+        self.assertEqual(list(rows[0]),
+                         ["amount_sum", "amount_avg", "amount_min",
+                          "amount_max", "amount_count", "note_count"])
+
+    def test_aggregate_group_by_flat_rows_first_seen(self):
+        rows = self._json(self.sales, "--group-by", "city",
+                          "--aggregate", "amount:sum",
+                          "--aggregate", "amount:count")
+        self.assertEqual(rows, [
+            {"city": "Paris", "amount_sum": 30, "amount_count": 2},
+            {"city": "Oslo", "amount_sum": 12, "amount_count": 2}])
+        # Groups match as rendered text (36 == "36"), the output
+        # group value keeps the first-seen type, empty groups
+        # under "" — via --to-csv, where --group-by is valid as
+        # the aggregate key.
+        path = self.dir / "types.json"
+        path.write_text(
+            '[{"id": 36, "v": 1}, {"id": "36", "v": 2},'
+            ' {"id": null, "v": 3}, {"v": 4}]\n', encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--group-by", "id",
+                                 "--aggregate", "v:sum")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(),
+                         ["id,v_sum", "36,3", ",7"])
+
+    def test_aggregate_empty_input(self):
+        header = self.dir / "header.csv"
+        header.write_text("city,amount\n", encoding="utf-8")
+        # No group: one row even with no data.
+        self.assertEqual(
+            self._json(header, "--aggregate", "amount:sum",
+                       "--aggregate", "amount:avg",
+                       "--aggregate", "amount:min",
+                       "--aggregate", "amount:count"),
+            [{"amount_sum": 0, "amount_avg": None,
+              "amount_min": None, "amount_count": 0}])
+        # With a group: no groups, no rows.
+        self.assertEqual(
+            self._json(header, "--group-by", "city",
+                       "--aggregate", "amount:sum"), [])
+        # A --filter matching nothing behaves the same, and an
+        # unknown aggregate column still errors (exit 2).
+        self.assertEqual(
+            self._json(self.sales, "--filter", "city=Zed",
+                       "--aggregate", "amount:sum"),
+            [{"amount_sum": 0}])
+        code, _, err = run_cli(str(self.sales), "--filter",
+                               "city=Zed", "--aggregate", "nope:sum")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("unknown column", err)
+
+    def test_aggregate_numeric_strings_and_overflow(self):
+        # --no-infer cells are strings; numeric ones aggregate.
+        rows = self._json(self.sales, "--no-infer",
+                          "--aggregate", "amount:sum",
+                          "--aggregate", "amount:min")
+        self.assertEqual(rows, [{"amount_sum": 42, "amount_min": 5}])
+        # Sums/averages never emit bare Infinity.
+        path = self.dir / "big.csv"
+        path.write_text("a\n1e308\n1e308\n", encoding="utf-8")
+        rows = self._json(path, "--aggregate", "a:sum",
+                          "--aggregate", "a:avg")
+        self.assertEqual(rows[0]["a_avg"], 1e308)
+        self.assertGreater(rows[0]["a_sum"], 10 ** 308)
+        code, out, err = run_cli(str(path), "--aggregate", "a:sum")
+        self.assertEqual(code, 0, msg=err)
+        self.assertNotIn("Infinity", out)
+
+    def test_aggregate_spec_and_data_errors_exit_2(self):
+        for extra in (("--aggregate", "nope:sum"),
+                      ("--aggregate", "amount:median"),
+                      ("--aggregate", "amount"),
+                      ("--aggregate", ":sum"),
+                      ("--aggregate", "amount:sum",
+                       "--aggregate", "amount:SUM"),
+                      # Non-numeric / boolean cells under a
+                      # numeric func are never silently skipped.
+                      ("--aggregate", "note:sum"),
+                      ("--group-by", "amount_sum",
+                       "--aggregate", "amount:sum")):
+            # The last case needs an amount_sum column to group
+            # by; give it its own file below.
+            if "amount_sum" in extra:
+                continue
+            code, out, err = run_cli(str(self.sales), *extra)
+            self.assertEqual(code, 2, msg=(extra, err))
+            self.assertEqual(out, "")
+        path = self.dir / "clash.csv"
+        path.write_text("amount_sum,amount\nx,1\n", encoding="utf-8")
+        code, _, err = run_cli(str(path), "--group-by", "amount_sum",
+                               "--aggregate", "amount:sum")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("collide with the --group-by column", err)
+        bool_path = self.dir / "bool.csv"
+        bool_path.write_text("flag\ntrue\nfalse\n", encoding="utf-8")
+        code, _, err = run_cli(str(bool_path),
+                               "--aggregate", "flag:sum")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("boolean", err)
+        # ...but count counts booleans/strings fine.
+        self.assertEqual(
+            self._json(bool_path, "--aggregate", "flag:count"),
+            [{"flag_count": 2}])
+
+    def test_rolling_basic_partial_windows_and_nulls(self):
+        rows = self._json(self.sales,
+                          "--rolling", "amount:2:sum",
+                          "--rolling", "amount:2:avg",
+                          "--rolling", "amount:3:count",
+                          "--rolling", "amount:2:min",
+                          "--rolling", "amount:2:max")
+        self.assertEqual(
+            [r["amount_rolling_2_sum"] for r in rows],
+            [10, 10, 5, 25, 27])
+        self.assertEqual(
+            [r["amount_rolling_2_avg"] for r in rows],
+            [10.0, 10.0, 5.0, 12.5, 13.5])
+        self.assertEqual(
+            [r["amount_rolling_3_count"] for r in rows],
+            [1, 1, 2, 2, 3])
+        self.assertEqual(
+            [r["amount_rolling_2_min"] for r in rows],
+            [10, 10, 5, 5, 7])
+        self.assertEqual(
+            [r["amount_rolling_2_max"] for r in rows],
+            [10, 10, 5, 20, 20])
+        # Original columns/order untouched, generated appended.
+        self.assertEqual(list(rows[0])[:3], ["city", "amount", "note"])
+        # Window 1 is the value itself; a window past the start
+        # is partial, not padded; all-empty window sum 0/avg null.
+        path = self.dir / "gaps.csv"
+        path.write_text("a,b\n,x\n,y\n3,z\n", encoding="utf-8")
+        rows = self._json(path, "--rolling", "a:2:sum",
+                          "--rolling", "a:2:avg",
+                          "--rolling", "a:99:count")
+        self.assertEqual([r["a_rolling_2_sum"] for r in rows],
+                         [0, 0, 3])
+        self.assertEqual([r["a_rolling_2_avg"] for r in rows],
+                         [None, None, 3.0])
+        self.assertEqual([r["a_rolling_99_count"] for r in rows],
+                         [0, 0, 1])
+
+    def test_rolling_per_group_and_chained(self):
+        grouped = self._json(self.sales, "--group-by", "city",
+                             "--rolling", "amount:2:sum")
+        # Windows never cross the Paris/Oslo boundary.
+        self.assertEqual(
+            [r["amount_rolling_2_sum"] for r in grouped["Paris"]],
+            [10, 10, 20])
+        self.assertEqual(
+            [r["amount_rolling_2_sum"] for r in grouped["Oslo"]],
+            [5, 12])
+        # A later spec may roll an earlier rolling column.
+        rows = self._json(self.sales, "--rolling", "amount:2:sum",
+                          "--rolling",
+                          "amount_rolling_2_sum:2:max")
+        self.assertEqual(
+            [r["amount_rolling_2_sum_rolling_2_max"] for r in rows],
+            [10, 10, 10, 25, 27])
+
+    def test_rolling_spec_and_data_errors_exit_2(self):
+        for extra in (("--rolling", "nope:2:sum"),
+                      ("--rolling", "amount:2:median"),
+                      ("--rolling", "amount:0:sum"),
+                      ("--rolling", "amount:-1:sum"),
+                      ("--rolling", "amount:2.5:sum"),
+                      ("--rolling", "amount:sum"),
+                      ("--rolling", "amount:2:sum",
+                       "--rolling", "amount:2:sum"),
+                      ("--rolling", "note:2:sum")):
+            code, out, err = run_cli(str(self.sales), *extra)
+            self.assertEqual(code, 2, msg=(extra, err))
+            self.assertEqual(out, "")
+        # Generated name already present in the input.
+        path = self.dir / "clash.csv"
+        path.write_text("amount,amount_rolling_2_sum\n1,9\n",
+                        encoding="utf-8")
+        code, _, err = run_cli(str(path), "--rolling",
+                               "amount:2:sum")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("already exists", err)
+
+    def test_composes_with_pipeline(self):
+        # --filter/--sort-by name originals; rolling computed
+        # before the window; --limit counts aggregated rows.
+        rows = self._json(self.sales, "--filter", "city=Paris",
+                          "--sort-by", "amount",
+                          "--rolling", "amount:2:sum",
+                          "--limit", "2",
+                          "--columns", "amount,amount_rolling_2_sum",
+                          "--rename", "amount_rolling_2_sum=run")
+        self.assertEqual(rows, [{"amount": None, "run": 0},
+                                {"amount": 10, "run": 10}])
+        rows = self._json(self.sales, "--group-by", "city",
+                          "--aggregate", "amount:sum",
+                          "--limit", "1", "--offset", "1",
+                          "--columns", "amount_sum",
+                          "--rename", "amount_sum=total")
+        self.assertEqual(rows, [{"total": 12}])
+        # Rolling feeds aggregate; aggregate lifts the
+        # --stats/--transpose bans on --group-by.
+        rows = self._json(self.sales, "--group-by", "city",
+                          "--rolling", "amount:2:sum",
+                          "--aggregate",
+                          "amount_rolling_2_sum:max")
+        self.assertEqual(rows, [
+            {"city": "Paris", "amount_rolling_2_sum_max": 20},
+            {"city": "Oslo", "amount_rolling_2_sum_max": 12}])
+        stats = self._json(self.sales, "--group-by", "city",
+                           "--aggregate", "amount:sum", "--stats")
+        self.assertEqual(stats["rows"], 2)
+        self.assertEqual(stats["columns"]["amount_sum"]["max"], 30)
+        rows = self._json(self.sales, "--group-by", "city",
+                          "--aggregate", "amount:sum", "--transpose")
+        self.assertEqual(rows, [
+            {"column": "city", "row_1": "Paris", "row_2": "Oslo"},
+            {"column": "amount_sum", "row_1": 30, "row_2": 12}])
+        # Without --aggregate those bans still apply.
+        for extra in (("--group-by", "city", "--rolling",
+                       "amount:2:sum", "--stats"),
+                      ("--group-by", "city", "--transpose"),
+                      ("--group-by", "city", "--rolling",
+                       "amount:2:sum", "--transpose")):
+            code, _, err = run_cli(str(self.sales), *extra)
+            self.assertEqual(code, 2, msg=(extra, err))
+        # --fill-missing runs first, so filled values aggregate.
+        rows = self._json(self.sales, "--fill-missing", "0",
+                          "--aggregate", "amount:count")
+        self.assertEqual(rows, [{"amount_count": 5}])
+        # --nested nests aggregated names; --dedupe sees them.
+        path = self.dir / "dotted.csv"
+        path.write_text("user.amount\n3\n4\n", encoding="utf-8")
+        self.assertEqual(
+            self._json(path, "--aggregate", "user.amount:sum",
+                       "--nested"),
+            [{"user": {"amount_sum": 7}}])
+
+    def test_composes_with_pivot_unpivot(self):
+        wide = self.dir / "wide.csv"
+        wide.write_text("city,jan,feb\nParis,3,5\nOslo,9,\n",
+                        encoding="utf-8")
+        # Melt, then aggregate the melted value per variable.
+        rows = self._json(wide, "--unpivot", "city",
+                          "--group-by", "variable",
+                          "--aggregate", "value:sum")
+        self.assertEqual(rows, [{"variable": "jan", "value_sum": 12},
+                                {"variable": "feb", "value_sum": 5}])
+        long = self.dir / "long.csv"
+        long.write_text("city,month,rain\nParis,jan,3\n"
+                        "Paris,feb,5\nOslo,jan,9\n", encoding="utf-8")
+        rows = self._json(long, "--pivot", "city,month,rain",
+                          "--aggregate", "jan:avg")
+        self.assertEqual(rows, [{"jan_avg": 6.0}])
+
+    def test_to_csv_aggregate_rolling_and_empty(self):
+        path = self.dir / "data.json"
+        path.write_text(
+            '[{"city": "Paris", "amount": 10},'
+            ' {"city": "Paris", "amount": 20},'
+            ' {"city": "Oslo", "amount": 5}]\n', encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--group-by", "city",
+                                 "--aggregate", "amount:sum")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(),
+                         ["city,amount_sum", "Paris,30", "Oslo,5"])
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--rolling", "amount:2:sum",
+                                 "--columns", "amount_rolling_2_sum")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(),
+                         ["amount_rolling_2_sum", "10", "30", "25"])
+        # --group-by without --aggregate is still a usage error
+        # in --to-csv mode.
+        code, _, err = run_cli(str(path), "--to-csv",
+                               "--group-by", "city")
+        self.assertEqual(code, 2, msg=err)
+        # Known columns: --limit 0 still writes the header.
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--group-by", "city",
+                                 "--aggregate", "amount:sum",
+                                 "--limit", "0")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines(), ["city,amount_sum"])
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_xlsx_aggregate_rolling(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["city", "amount"])
+        ws.append(["Paris", 10])
+        ws.append(["Paris", None])
+        ws.append(["Oslo", 5])
+        path = self.dir / "data.xlsx"
+        wb.save(path)
+        self.assertEqual(
+            self._json(path, "--group-by", "city",
+                       "--aggregate", "amount:sum",
+                       "--aggregate", "amount:count"),
+            [{"city": "Paris", "amount_sum": 10, "amount_count": 1},
+             {"city": "Oslo", "amount_sum": 5, "amount_count": 1}])
+        rows = self._json(path, "--rolling", "amount:2:sum")
+        self.assertEqual([r["amount_rolling_2_sum"] for r in rows],
+                         [10, 10, 5])
+
+    def test_unit_aggregate_rolling(self):
+        rows, columns = csv_to_json.aggregate_rows(
+            [{"g": "a", "v": 1}, {"g": "a", "v": None},
+             {"g": "b", "v": 4}],
+            [("v", "sum"), ("v", "count")], group_by="g")
+        self.assertEqual(columns, ["g", "v_sum", "v_count"])
+        self.assertEqual(rows, [{"g": "a", "v_sum": 1, "v_count": 1},
+                                {"g": "b", "v_sum": 4, "v_count": 1}])
+        self.assertEqual(
+            csv_to_json.aggregate_rows([], [("v", "avg")]),
+            ([{"v_avg": None}], ["v_avg"]))
+        rows, added = csv_to_json.rolling_rows(
+            [{"v": 3}, {"v": 1}, {"v": 4}], [("v", 2, "min")])
+        self.assertEqual(added, ["v_rolling_2_min"])
+        self.assertEqual([r["v_rolling_2_min"] for r in rows],
+                         [3, 1, 1])
+        with self.assertRaises(csv_to_json.AggregationError):
+            csv_to_json.aggregate_rows([{"v": "x"}], [("v", "sum")])
+        with self.assertRaises(csv_to_json.AggregationError):
+            csv_to_json.rolling_rows([{"v": True}], [("v", 1, "sum")])
+
+    def test_sort_by_empty_string_sorts_first(self):
+        # v1.16.0 fix: "" is an empty cell and sorts with null,
+        # before booleans/numbers/strings — it used to sort as a
+        # string, after numbers.
+        path = self.dir / "mixed.json"
+        path.write_text(
+            '[{"a": 10}, {"a": ""}, {"a": 2}, {"a": null},'
+            ' {"a": true}, {"a": "x"}]\n', encoding="utf-8")
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--sort-by", "a")
+        self.assertEqual(code, 0, msg=err)
+        # Both empty rows write as "" (a lone empty CSV field).
+        self.assertEqual(out.splitlines(),
+                         ["a", '""', '""', "true", "2", "10", "x"])
+        self.assertEqual(csv_to_json._sort_key(""),
+                         csv_to_json._sort_key(None))
+
+
 class DeepNestingTests(unittest.TestCase):
     """Deeply nested input/output (v1.15.0 fix): a JSON value
     nested tens of thousands of levels deep crashed --to-csv with

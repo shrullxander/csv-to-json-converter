@@ -11,17 +11,23 @@ Usage:
                             [--fill-missing VALUE] [--dedupe] [--transpose]
                             [--pivot INDEX,COLUMN,VALUE]
                             [--unpivot ID[,ID...]]
+                            [--aggregate COL:FUNC ...]
+                            [--rolling COL:WINDOW:FUNC ...]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...] [--transpose]
                             [--pivot INDEX,COLUMN,VALUE]
                             [--unpivot ID[,ID...]]
+                            [--aggregate COL:FUNC ...]
+                            [--rolling COL:WINDOW:FUNC ...]
     python csv_to_json.py input.json --to-csv [--out output.csv]
                             [--delimiter C] [--limit N] [--offset N]
                             [--filter COL=VALUE ...] [--sort-by COLUMN]
                             [--dedupe] [--transpose]
                             [--pivot INDEX,COLUMN,VALUE]
                             [--unpivot ID[,ID...]]
+                            [--aggregate COL:FUNC ...]
+                            [--rolling COL:WINDOW:FUNC ...]
 
 CSV -> JSON auto-detects the delimiter (comma, semicolon, or tab) from
 the file when --delimiter is omitted; --delimiter overrides the guess.
@@ -91,7 +97,8 @@ the name is the original column (like --filter/--sort-by) and the
 group column need not be output. The --limit/--offset window counts
 flat rows before grouping (after --dedupe, when it is on). An unknown column name is an error naming
 the available columns, like --columns. It applies to CSV and .xlsx
-input; it is not valid with --to-csv.
+input; with --to-csv it is valid only as the --aggregate grouping
+key (see --aggregate below).
 
 --fill-missing VALUE replaces every empty cell (null with inference
 on, "" with --no-infer; whitespace-only cells count as empty, like
@@ -195,6 +202,51 @@ surviving rows the output is [] (or a header-only CSV naming the
 reshaped columns: the ID columns plus "variable"/"value", or just
 INDEX for --pivot, whose other columns come from the data).
 
+--aggregate COL:FUNC (repeatable; FUNC is sum, avg, min, max, or
+count) collapses the table to aggregate values, one output column
+per spec named COL_FUNC. Without --group-by the output is a single
+row — even for empty input, where sum/count are 0 and avg/min/max
+are null. With --group-by COLUMN the output is one flat row per
+group instead of the usual grouped object: the group column first
+(first-seen original value; groups match as rendered text, like
+--group-by keys), then the aggregates, groups in first-seen order;
+empty input then yields no rows. That flat shape is also what makes
+--group-by valid with --to-csv when --aggregate is present, and
+lifts the --stats/--transpose bans on --group-by (they then see the
+aggregated rows). count counts non-empty cells of any type; the
+other functions skip empty cells and need numbers — numeric strings
+count as numbers (so --no-infer and JSON string values aggregate),
+but a non-numeric or boolean cell is an error (exit 2), never
+silently skipped. An unknown column, an unknown function, a
+malformed spec, a repeated output column, or an aggregate column
+colliding with the group column is likewise exit 2. Sums and
+averages are overflow-safe like --stats mean (no bare Infinity).
+
+--rolling COL:WINDOW:FUNC (repeatable; WINDOW a positive integer,
+FUNC as above) appends a column COL_rolling_WINDOW_FUNC holding,
+for each row, FUNC over the trailing WINDOW rows ending at that
+row (fewer at the start — partial windows, never null padding).
+Empty cells are skipped (count counts the non-empty ones in the
+window; sum over an all-empty window is 0, avg/min/max null), and
+non-numeric cells error as with --aggregate. With --group-by (and
+no --aggregate) windows never cross a group boundary and the
+output is the usual grouped object; with --aggregate too, rolling
+runs per group first and the aggregate may then name the rolling
+column. A generated name that already exists is an error (exit 2),
+as are an unknown column/function and a non-positive window.
+Later --rolling specs may name an earlier rolling column.
+
+Both work for CSV, .xlsx, and --to-csv, and sit in the pipeline
+just after --pivot/--unpivot: --fill-missing/--filter/--sort-by
+name the original columns (so --sort-by sets the rolling window
+order), --pivot/--unpivot reshape first (so aggregates can name
+"variable"/"value" or a pivoted column), --group-by names the
+pre-aggregate columns, and --columns/--rename/--dedupe/
+--limit/--offset/--nested/--stats/--transpose name the
+aggregated/rolled columns. In particular --limit/--offset count
+aggregated rows, while rolling is computed over every surviving
+row before the window selects from it.
+
 --stats replaces the row output with a summary of the rows that
 would have been output: {"rows": N, "columns": {name: {...}}}, one
 entry per column (in output order) with its type ("string",
@@ -245,7 +297,7 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -264,6 +316,15 @@ class PivotConflictError(ConversionError):
     INDEX field name). Reported like a usage error (exit 2): the
     requested pivot cannot represent the table as specified, and
     silently overwriting or aggregating a cell would lose data."""
+
+
+class AggregationError(ConversionError):
+    """An --aggregate/--rolling spec or data conflict: an unknown
+    column, a non-numeric cell under a numeric function, or a
+    generated column name colliding with an existing one. Reported
+    like a usage error (exit 2), like PivotConflictError: the
+    requested aggregation cannot represent the table as specified,
+    and silently skipping a value would corrupt the result."""
 
 
 def infer_value(raw: str | None):
@@ -495,7 +556,12 @@ def _sort_key(value) -> tuple:
     int (True == 1), so without the check True would sort as the
     number 1.
     """
-    if value is None:
+    if value is None or value == "":
+        # "" is an empty cell too (--no-infer CSV, a JSON ""), and
+        # the documented order puts null/empty first; it used to
+        # sort as a string, after booleans and numbers, so a
+        # --to-csv column mixing "" with numbers put the empty
+        # cell last instead of first (v1.16.0 fix).
         return (0, 0, "")
     if isinstance(value, bool):
         return (1, int(value), "")
@@ -752,6 +818,291 @@ def pivot_rows(rows: list[dict], index: str, column: str,
         for index_key in index_order
     ]
     return pivoted, [index, *column_order]
+
+
+#: Functions --aggregate/--rolling accept.
+_AGG_FUNCS = ("sum", "avg", "min", "max", "count")
+
+
+def _aggregate_column(column: str, func: str) -> str:
+    """The output column an --aggregate spec produces."""
+    return f"{column}_{func}"
+
+
+def _rolling_column(column: str, window: int, func: str) -> str:
+    """The column a --rolling spec appends."""
+    return f"{column}_rolling_{window}_{func}"
+
+
+def _validate_aggregate(specs: list[tuple[str, str]],
+                        available: list[str],
+                        group_by: str | None = None) -> None:
+    """Reject an --aggregate spec that cannot be applied.
+
+    Unknown columns and an output name colliding with the group
+    column are AggregationErrors (exit 2), validated against the
+    (possibly reshaped) column list so a bad spec errors even when
+    no rows survive --filter. Duplicate output names are rejected
+    earlier, in parse_args.
+    """
+    unknown = [c for c, _ in specs if c not in available]
+    if unknown:
+        raise AggregationError(
+            "--aggregate names unknown column(s): "
+            + ", ".join(unknown)
+            + "; available columns: " + ", ".join(available)
+        )
+    if group_by is not None:
+        clash = [_aggregate_column(c, f) for c, f in specs
+                 if _aggregate_column(c, f) == group_by]
+        if clash:
+            raise AggregationError(
+                "--aggregate output column(s) " + ", ".join(clash)
+                + f" would collide with the --group-by column "
+                f"{group_by!r}; rename that column first"
+            )
+
+
+def _validate_rolling(specs: list[tuple[str, int, str]],
+                      available: list[str]) -> None:
+    """Reject a --rolling spec that cannot be applied.
+
+    Like _validate_aggregate (exit 2, checked against the column
+    list, empty results included). A later spec may name an
+    earlier spec's generated column, so the available list grows
+    as specs are checked; a generated name that already exists
+    would silently overwrite that column, so it is an error.
+    """
+    known = list(available)
+    for column, window, func in specs:
+        if column not in known:
+            raise AggregationError(
+                "--rolling names unknown column: " + column
+                + "; available columns: " + ", ".join(known)
+            )
+        generated = _rolling_column(column, window, func)
+        if generated in known:
+            raise AggregationError(
+                f"--rolling would create column {generated!r}, "
+                "which already exists; rename that column first"
+            )
+        known.append(generated)
+
+
+def _is_missing(value) -> bool:
+    """An empty cell for --aggregate/--rolling: null, or "" (the
+    --no-infer / JSON spelling of empty)."""
+    return value is None or value == ""
+
+
+def _numeric_cell(value, column: str, func: str, flag: str):
+    """One cell as a number for a numeric aggregate/rolling func.
+
+    Returns None for an empty cell (skipped). Numbers pass through;
+    numeric strings are read as numbers (the strict inference
+    rules, so --no-infer and JSON string values aggregate, while
+    "nan"/"1_000" do not). Anything else — a plain string, a
+    boolean (bool is an int subclass, but true is not 1 here), a
+    nested value — is an AggregationError: silently skipping it
+    would corrupt the result. The offending value is named by
+    type and column, not echoed whole (it could be huge).
+    """
+    if _is_missing(value):
+        return None
+    if isinstance(value, bool):
+        raise AggregationError(
+            f"{flag} {column}:{func} needs numbers, but column "
+            f"{column!r} holds a boolean; filter those rows out "
+            "or aggregate a numeric column"
+        )
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        inferred = infer_value(value)
+        if isinstance(inferred, (int, float)) \
+                and not isinstance(inferred, bool):
+            return inferred
+    raise AggregationError(
+        f"{flag} {column}:{func} needs numbers, but column "
+        f"{column!r} holds a {_json_type_name(value)} value; "
+        "filter those rows out or aggregate a numeric column"
+    )
+
+
+def _exact_number(exact: Fraction):
+    """An exact Fraction as a JSON number, overflow-safe: a float
+    when one can hold it, else the exact/nearest int (the same
+    policy as _column_mean, so a sum past float range never
+    becomes bare Infinity)."""
+    try:
+        return float(exact)
+    except OverflowError:
+        if exact.denominator == 1:
+            return exact.numerator
+        return round(exact)
+
+
+def _aggregate_value(values: list, column: str, func: str,
+                     flag: str):
+    """FUNC over one column's values (--aggregate).
+
+    count counts non-empty cells of any type. The numeric
+    functions skip empty cells; over no numbers sum is 0 and
+    avg/min/max are null. An all-int sum stays an int; other sums
+    are exact (Fraction) so 1e308 + 1e308 stays finite, and avg
+    reuses the overflow-safe _column_mean.
+    """
+    if func == "count":
+        return sum(1 for v in values if not _is_missing(v))
+    numbers = [n for n in (_numeric_cell(v, column, func, flag)
+                           for v in values) if n is not None]
+    if not numbers:
+        return 0 if func == "sum" else None
+    if func == "sum":
+        if all(isinstance(n, int) for n in numbers):
+            return sum(numbers)
+        return _exact_number(sum(Fraction(n) for n in numbers))
+    if func == "avg":
+        return _column_mean(numbers)
+    if func == "min":
+        return min(numbers)
+    return max(numbers)
+
+
+def aggregate_rows(rows: list[dict],
+                   specs: list[tuple[str, str]],
+                   group_by: str | None = None
+                   ) -> tuple[list[dict], list[str]]:
+    """Collapse rows to aggregates (--aggregate COL:FUNC ...).
+
+    Without *group_by*: one output row holding COL_FUNC per spec,
+    even for empty *rows* (sum/count 0, avg/min/max null). With
+    *group_by*: one flat row per group — the group column first
+    (first-seen original value; groups match as rendered text,
+    like --group-by keys, so 36 and "36" are one group), then the
+    aggregates, groups in first-seen order; empty *rows* yields
+    no rows. Returns ``(rows, output_columns)``, known even for
+    empty input. Callers validate first with _validate_aggregate().
+    """
+    columns = [_aggregate_column(c, f) for c, f in specs]
+    if group_by is None:
+        buckets: list[tuple[object, list[dict]]] = [(None, rows)]
+        output_columns = columns
+    else:
+        order: list[str] = []
+        grouped: dict[str, tuple[object, list[dict]]] = {}
+        for row in rows:
+            key = _group_key(row.get(group_by))
+            if key not in grouped:
+                grouped[key] = (row.get(group_by), [])
+                order.append(key)
+            grouped[key][1].append(row)
+        buckets = [grouped[key] for key in order]
+        output_columns = [group_by, *columns]
+    aggregated = []
+    for group_value, bucket in buckets:
+        out: dict = {}
+        if group_by is not None:
+            out[group_by] = group_value
+        for (column, func), name in zip(specs, columns):
+            out[name] = _aggregate_value(
+                [row.get(column) for row in bucket],
+                column, func, "--aggregate")
+        aggregated.append(out)
+    return aggregated, output_columns
+
+
+def rolling_rows(rows: list[dict],
+                 specs: list[tuple[str, int, str]],
+                 group_keys: list[str] | None = None
+                 ) -> tuple[list[dict], list[str]]:
+    """Append rolling-window columns (--rolling COL:WINDOW:FUNC).
+
+    Each spec appends COL_rolling_WINDOW_FUNC: for every row, FUNC
+    over the trailing WINDOW rows ending at that row, in the
+    current row order (partial windows at the start). With
+    *group_keys* (the parallel --group-by keys) windows never
+    cross a group boundary — each group's rows form their own
+    sequence, in row order. Empty cells are skipped (count counts
+    non-empty cells in the window; sum over an all-empty window
+    is 0, avg/min/max null); non-numeric cells error like
+    --aggregate. Specs apply in order, so a later spec may roll
+    an earlier spec's column. Returns ``(rows, added_columns)``.
+    Callers validate first with _validate_rolling().
+
+    Sliding state per partition (running exact sum + count, a
+    monotonic deque for min/max) keeps this O(rows) per spec
+    instead of O(rows x window).
+    """
+    from collections import deque
+
+    out = [dict(row) for row in rows]
+    added: list[str] = []
+    # Partition row indices by group key, preserving row order
+    # within each partition (one partition when ungrouped).
+    partitions: dict[str | None, list[int]] = {}
+    for i in range(len(out)):
+        key = group_keys[i] if group_keys is not None else None
+        partitions.setdefault(key, []).append(i)
+    for column, window, func in specs:
+        name = _rolling_column(column, window, func)
+        added.append(name)
+        if func == "count":
+            # Presence as 1/None, so the shared present-tally
+            # below is the window count.
+            cells: list = [None if _is_missing(row.get(column)) else 1
+                           for row in out]
+        else:
+            cells = [_numeric_cell(row.get(column), column, func,
+                                   "--rolling") for row in out]
+        for indices in partitions.values():
+            running = Fraction(0)   # exact window sum (sum/avg)
+            present = 0             # non-empty cells in window
+            floats = 0              # float cells in window (sum
+                                    # stays int while this is 0)
+            extremes: deque = deque()  # monotonic, for min/max
+            for pos, i in enumerate(indices):
+                value = cells[i]
+                if value is not None:
+                    present += 1
+                    if isinstance(value, float):
+                        floats += 1
+                    if func in ("sum", "avg"):
+                        running += Fraction(value)
+                    elif func in ("min", "max"):
+                        while extremes and (
+                                (func == "min"
+                                 and cells[extremes[-1]] >= value)
+                                or (func == "max"
+                                    and cells[extremes[-1]] <= value)):
+                            extremes.pop()
+                        extremes.append(i)
+                if pos >= window:
+                    leaving = cells[indices[pos - window]]
+                    if leaving is not None:
+                        present -= 1
+                        if isinstance(leaving, float):
+                            floats -= 1
+                        if func in ("sum", "avg"):
+                            running -= Fraction(leaving)
+                    if extremes and extremes[0] == indices[pos - window]:
+                        extremes.popleft()
+                if func == "count":
+                    out[i][name] = present
+                elif func == "sum":
+                    if not present:
+                        out[i][name] = 0
+                    elif floats:
+                        out[i][name] = _exact_number(running)
+                    else:
+                        out[i][name] = running.numerator
+                elif func == "avg":
+                    out[i][name] = (_exact_number(running / present)
+                                    if present else None)
+                else:  # min / max
+                    out[i][name] = (cells[extremes[0]]
+                                    if extremes else None)
+    return out, added
 
 
 def _json_type_name(value) -> str:
@@ -1464,7 +1815,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "--filter/--sort-by) and the group column need not be "
              "output; the --limit/--offset window counts flat rows "
              "before grouping; an unknown name is an error naming "
-             "the available columns; not valid with --to-csv",
+             "the available columns; not valid with --to-csv "
+             "except as the --aggregate grouping key (flat rows "
+             "per group; see --aggregate)",
     )
     parser.add_argument(
         "--stats", action="store_true",
@@ -1473,7 +1826,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "distinct, min, max, mean}}}); applies after --filter, "
              "--sort-by, --columns, --rename, and --limit/--offset, "
              "so it summarises the filtered, selected, renamed "
-             "window; not valid with --to-csv, --nested, --group-by, or --transpose",
+             "window; not valid with --to-csv, --nested, "
+             "--group-by (unless --aggregate makes the output "
+             "flat), or --transpose",
     )
     parser.add_argument(
         "--fill-missing", metavar="VALUE", default=None,
@@ -1543,6 +1898,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "cannot combine with --pivot",
     )
     parser.add_argument(
+        "--aggregate", metavar="COL:FUNC", action="append",
+        default=None,
+        help="collapse the table to aggregates: COL:FUNC with "
+             "FUNC one of sum/avg/min/max/count, repeatable, one "
+             "output column COL_FUNC per spec; without --group-by "
+             "the output is a single row (even for empty input: "
+             "sum/count 0, avg/min/max null), with --group-by "
+             "COLUMN one flat row per group (group column first, "
+             "first-seen order) instead of the grouped object — "
+             "which also makes --group-by valid with --to-csv "
+             "and lifts its --stats/--transpose bans; count counts "
+             "non-empty cells of any type, the other functions "
+             "skip empty cells and need numbers (numeric strings "
+             "count; a non-numeric or boolean cell is an error, "
+             "exit 2, as are an unknown column/function and a "
+             "repeated output column); works for CSV, .xlsx, and "
+             "--to-csv; runs after --fill-missing/--filter/"
+             "--sort-by/--pivot/--unpivot/--rolling, and "
+             "--columns/--rename/--dedupe/--limit/--offset/"
+             "--nested/--stats/--transpose name the aggregated "
+             "columns (--limit counts aggregated rows)",
+    )
+    parser.add_argument(
+        "--rolling", metavar="COL:WINDOW:FUNC", action="append",
+        default=None,
+        help="append a rolling-window column "
+             "COL_rolling_WINDOW_FUNC: for each row, FUNC (sum/"
+             "avg/min/max/count) over the trailing WINDOW rows "
+             "ending at that row (partial windows at the start); "
+             "repeatable, later specs may name an earlier rolling "
+             "column; empty cells are skipped (count counts "
+             "non-empty cells; sum over an all-empty window is 0, "
+             "avg/min/max null) and non-numeric cells error like "
+             "--aggregate (exit 2, as do an unknown column/"
+             "function, a non-positive window, and a generated "
+             "name that already exists); with --group-by windows "
+             "never cross a group boundary; works for CSV, .xlsx, "
+             "and --to-csv; runs after --fill-missing/--filter/"
+             "--sort-by (which sets the window order) and "
+             "--pivot/--unpivot, before --aggregate and "
+             "--columns/--rename/--dedupe/--limit/--offset/"
+             "--nested/--stats/--transpose (rolling is computed "
+             "over every surviving row, then the window selects)",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -1564,8 +1964,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--offset must be 0 or greater")
     if args.nested and args.to_csv:
         parser.error("--nested only applies to CSV -> JSON, not --to-csv")
-    if args.group_by is not None and args.to_csv:
-        parser.error("--group-by only applies to CSV -> JSON, not --to-csv")
+    if args.group_by is not None and args.to_csv \
+            and args.aggregate is None:
+        # With --aggregate the group key becomes a flat column,
+        # which CSV can hold; the grouped object cannot.
+        parser.error("--group-by only applies to CSV -> JSON, not "
+                     "--to-csv (except as the --aggregate "
+                     "grouping key)")
     if args.stats and args.to_csv:
         parser.error("--stats only applies to CSV -> JSON, not --to-csv")
     if args.stats and args.nested:
@@ -1578,14 +1983,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--fill-missing VALUE must not be empty or "
                      "whitespace-only (it would fill empty cells "
                      "with emptiness)")
-    if args.stats and args.group_by is not None:
+    if args.stats and args.group_by is not None \
+            and args.aggregate is None:
+        # With --aggregate the output is flat rows again, which
+        # --stats can summarise.
         parser.error("--stats cannot be combined with --group-by "
                      "(grouped output is already a summary by value)")
     if args.transpose and args.nested:
         parser.error("--transpose cannot be combined with --nested "
                      "(transpose flips a flat table; nested output "
                      "is not one)")
-    if args.transpose and args.group_by is not None:
+    if args.transpose and args.group_by is not None \
+            and args.aggregate is None:
+        # With --aggregate the output is a flat table again,
+        # which --transpose can flip.
         parser.error("--transpose cannot be combined with --group-by "
                      "(grouped output is an object of row arrays, "
                      "not a flat table)")
@@ -1618,6 +2029,57 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--unpivot names ID column(s) twice: "
                          + ", ".join(dupes))
         args.unpivot = id_columns
+    if args.aggregate is not None:
+        # COL:FUNC, split from the right so a column name may
+        # itself contain ":"; FUNC is case-insensitive.
+        specs: list[tuple[str, str]] = []
+        for spec in args.aggregate:
+            column, sep, func = spec.rpartition(":")
+            column, func = column.strip(), func.strip().lower()
+            if not sep or column == "" or func not in _AGG_FUNCS:
+                parser.error("--aggregate needs COL:FUNC with FUNC "
+                             "one of " + "/".join(_AGG_FUNCS)
+                             + f" (got {spec!r})")
+            specs.append((column, func))
+        outputs = [_aggregate_column(c, f) for c, f in specs]
+        if len(set(outputs)) != len(outputs):
+            dupes = sorted({o for o in outputs
+                            if outputs.count(o) > 1})
+            parser.error("--aggregate names output column(s) "
+                         "twice: " + ", ".join(dupes))
+        args.aggregate = specs
+    if args.rolling is not None:
+        # COL:WINDOW:FUNC, split from the right twice so a column
+        # name may itself contain ":".
+        rolling_specs: list[tuple[str, int, str]] = []
+        for spec in args.rolling:
+            column, sep, rest = spec.rpartition(":")
+            column, sep2, window_text = column.rpartition(":")
+            column = column.strip()
+            func = rest.strip().lower()
+            window_text = window_text.strip()
+            window = None
+            if sep and sep2 and column != "" \
+                    and func in _AGG_FUNCS \
+                    and window_text.isdigit():
+                try:
+                    window = int(window_text)
+                except ValueError:
+                    window = None  # absurd digit count
+            if window is None or window < 1:
+                parser.error("--rolling needs COL:WINDOW:FUNC with "
+                             "WINDOW a positive integer and FUNC "
+                             "one of " + "/".join(_AGG_FUNCS)
+                             + f" (got {spec!r})")
+            rolling_specs.append((column, window, func))
+        outputs = [_rolling_column(c, w, f)
+                   for c, w, f in rolling_specs]
+        if len(set(outputs)) != len(outputs):
+            dupes = sorted({o for o in outputs
+                            if outputs.count(o) > 1})
+            parser.error("--rolling names output column(s) "
+                         "twice: " + ", ".join(dupes))
+        args.rolling = rolling_specs
     if args.to_csv and args.no_infer:
         # --no-infer controls CSV cell type inference, which --to-csv
         # never does (its values already have JSON types); it used to
@@ -1729,6 +2191,30 @@ def main(argv: list[str] | None = None) -> int:
                 _validate_unpivot(args.unpivot, available)
                 rows, reshaped_columns = unpivot_rows(
                     rows, available, args.unpivot)
+            # --rolling then --aggregate, after the reshape:
+            # --group-by (only valid here with --aggregate) names
+            # the reshaped columns and partitions the rolling
+            # windows; --columns/--rename/--dedupe/window/
+            # --transpose below name the rolled/aggregated
+            # columns. Specs validate against the column list, so
+            # an unknown name errors (exit 2) even when --filter
+            # emptied the rows.
+            group_keys = None
+            if args.group_by is not None:
+                _validate_group_by(args.group_by, reshaped_columns)
+                group_keys = [_group_key(row.get(args.group_by))
+                              for row in rows]
+            if args.rolling is not None:
+                _validate_rolling(args.rolling, reshaped_columns)
+                rows, added = rolling_rows(rows, args.rolling,
+                                           group_keys)
+                reshaped_columns = [*reshaped_columns, *added]
+            if args.aggregate is not None:
+                _validate_aggregate(args.aggregate,
+                                    reshaped_columns,
+                                    group_by=args.group_by)
+                rows, reshaped_columns = aggregate_rows(
+                    rows, args.aggregate, group_by=args.group_by)
             if args.columns is not None:
                 _validate_columns(args.columns, reshaped_columns)
                 rows = select_columns(rows, args.columns)
@@ -1746,6 +2232,8 @@ def main(argv: list[str] | None = None) -> int:
             fieldnames = (output_columns
                           if args.pivot is not None
                           or args.unpivot is not None
+                          or args.aggregate is not None
+                          or args.rolling is not None
                           else args.columns)
             if args.rename is not None:
                 # Validation uses the columns actually being output
@@ -1781,15 +2269,18 @@ def main(argv: list[str] | None = None) -> int:
                 write_csv(rows, out_path, args.delimiter or ",",
                           fieldnames=fieldnames)
         else:
-            # With --pivot/--unpivot, --columns/--rename/--group-by
-            # name the reshaped columns, not the header, so their
+            # With --pivot/--unpivot/--aggregate/--rolling,
+            # --columns/--rename/--group-by name the reshaped/
+            # aggregated/rolled columns, not the header, so their
             # validation is deferred until after the reshape below
             # (the readers would reject e.g. --columns variable
             # against the original header). --filter/--sort-by keep
             # naming the original columns and are validated by the
             # readers as usual.
             reshaping = (args.pivot is not None
-                         or args.unpivot is not None)
+                         or args.unpivot is not None
+                         or args.aggregate is not None
+                         or args.rolling is not None)
             if in_path.suffix.lower() == ".xlsx":
                 rows, header = _read_xlsx_table(
                     in_path, args.sheet, infer=not args.no_infer,
@@ -1872,6 +2363,29 @@ def main(argv: list[str] | None = None) -> int:
                 _validate_group_by(args.group_by, reshaped_columns)
                 group_keys = [_group_key(row.get(args.group_by))
                               for row in rows]
+            # --rolling then --aggregate, after the reshape and
+            # the group-key capture: rolling windows partition by
+            # group (never crossing a boundary), aggregate
+            # collapses to one row per group (or one row total)
+            # and may name a rolling column. Afterwards the output
+            # is flat, so group_keys is cleared — --dedupe, the
+            # window, --nested/--stats/--transpose below all see
+            # the aggregated rows, and --limit counts them.
+            # Specs validate against the column list, so an
+            # unknown name errors (exit 2) even when no rows
+            # survive.
+            if args.rolling is not None:
+                _validate_rolling(args.rolling, reshaped_columns)
+                rows, added = rolling_rows(rows, args.rolling,
+                                           group_keys)
+                reshaped_columns = [*reshaped_columns, *added]
+            if args.aggregate is not None:
+                _validate_aggregate(args.aggregate,
+                                    reshaped_columns,
+                                    group_by=args.group_by)
+                rows, reshaped_columns = aggregate_rows(
+                    rows, args.aggregate, group_by=args.group_by)
+                group_keys = None
             if args.columns is not None:
                 # Selection applies to the flat rows, before --nested
                 # turns dot-notation headers into objects. With
@@ -1961,9 +2475,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.nested:
                     rows = nest_rows(rows)
                 write_json(rows, out_path, args.indent)
-    except PivotConflictError as exc:
-        # A duplicate (INDEX, COLUMN) pair / index-name collision:
-        # the requested pivot cannot represent the table, reported
+    except (PivotConflictError, AggregationError) as exc:
+        # A duplicate (INDEX, COLUMN) pair / index-name collision,
+        # or an --aggregate/--rolling spec/data conflict: the
+        # requested reshape cannot represent the table, reported
         # as a usage error (exit 2) like other flag-shape problems.
         print(f"error: {exc}", file=sys.stderr)
         return 2

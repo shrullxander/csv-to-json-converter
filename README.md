@@ -4,6 +4,23 @@ A small command-line tool that converts CSV to JSON and JSON back to
 CSV, with sensible type inference. It also reads Excel `.xlsx` files
 (needs the optional `openpyxl` package).
 
+## What's new in 1.16.0
+
+- `--aggregate COL:FUNC` (repeatable; `sum`/`avg`/`min`/`max`/
+  `count`) collapses the table to one `COL_FUNC` column per spec —
+  a single row, or with `--group-by COLUMN` one flat row per group
+  (which also makes `--group-by` valid with `--to-csv` and lifts
+  its `--stats`/`--transpose` bans). `--rolling COL:WINDOW:FUNC`
+  (repeatable) appends a `COL_rolling_WINDOW_FUNC` trailing-window
+  column, per group when `--group-by` is on. Both work for CSV,
+  `.xlsx`, and `--to-csv`, run after `--pivot`/`--unpivot`, and
+  validate columns/functions as usage errors (exit 2); a
+  non-numeric cell under a numeric function is an error, never
+  silently skipped. See "Aggregate and rolling windows" below.
+- `--sort-by` empty-string fix: an empty string cell (`""`, e.g.
+  from JSON input) sorted as a string — after booleans and
+  numbers — instead of with `null`, first, as documented.
+
 ## What's new in 1.15.0
 
 - `--pivot INDEX,COLUMN,VALUE` spreads a long table wide (each
@@ -324,6 +341,65 @@ naming the reshaped columns — the ID columns plus
 `variable`/`value`, or just INDEX for `--pivot`, whose other
 columns come from the data).
 
+Aggregate and rolling windows:
+
+```bash
+python csv_to_json.py sales.csv --aggregate amount:sum --aggregate amount:avg
+python csv_to_json.py sales.csv --group-by city --aggregate amount:sum
+python csv_to_json.py sales.csv --rolling amount:7:avg
+python csv_to_json.py sales.json --to-csv --group-by city --aggregate amount:sum
+```
+
+`--aggregate COL:FUNC` is repeatable; `FUNC` is `sum`, `avg`,
+`min`, `max`, or `count`, and each spec produces one output column
+named `COL_FUNC`. Without `--group-by` the output is a single row —
+even for empty input, where `sum`/`count` are `0` and
+`avg`/`min`/`max` are `null`. With `--group-by COLUMN` the output
+is one **flat** row per group instead of the usual grouped object:
+the group column first (first-seen original value; groups match as
+rendered text, like `--group-by` keys, so `36` and `"36"` are one
+group), then the aggregates, groups in first-seen order; empty
+input then yields no rows. That flat shape also makes `--group-by`
+valid with `--to-csv` when `--aggregate` is present, and lifts the
+`--stats`/`--transpose` bans on `--group-by` (they then see the
+aggregated rows). `count` counts non-empty cells of any type; the
+other functions skip empty cells and need numbers — numeric strings
+count as numbers (so `--no-infer` and JSON string values aggregate),
+but a non-numeric or boolean cell is an error (exit 2), never
+silently skipped. An unknown column, an unknown function, a
+malformed spec, a repeated output column, or an aggregate column
+colliding with the group column is likewise exit 2. Sums and
+averages are overflow-safe like `--stats` mean (no bare
+`Infinity`).
+
+`--rolling COL:WINDOW:FUNC` is repeatable; `WINDOW` is a positive
+integer and `FUNC` as above. It appends a column
+`COL_rolling_WINDOW_FUNC` holding, for each row, `FUNC` over the
+trailing `WINDOW` rows ending at that row (fewer at the start —
+partial windows, never null padding). Empty cells are skipped
+(`count` counts the non-empty ones in the window; `sum` over an
+all-empty window is `0`, `avg`/`min`/`max` `null`), and
+non-numeric cells error as with `--aggregate`. With `--group-by`
+(and no `--aggregate`) windows never cross a group boundary and
+the output is the usual grouped object; with `--aggregate` too,
+rolling runs per group first and the aggregate may then name the
+rolling column. A generated name that already exists is an error
+(exit 2), as are an unknown column/function and a non-positive
+window. Later `--rolling` specs may name an earlier rolling
+column.
+
+Both work for CSV, `.xlsx`, and `--to-csv`, and sit in the pipeline
+just after `--pivot`/`--unpivot`: `--fill-missing`/`--filter`/
+`--sort-by` name the original columns (so `--sort-by` sets the
+rolling window order), `--pivot`/`--unpivot` reshape first (so
+aggregates can name `variable`/`value` or a pivoted column),
+`--group-by` names the pre-aggregate columns, and `--columns`/
+`--rename`/`--dedupe`/`--limit`/`--offset`/`--nested`/`--stats`/
+`--transpose` name the aggregated/rolled columns. In particular
+`--limit`/`--offset` count aggregated rows, while rolling is
+computed over every surviving row before the window selects from
+it.
+
 Summarise a file instead of converting it:
 
 ```bash
@@ -530,13 +606,15 @@ diff data.csv back.csv   # identical for plain values
 | `--filter COL=VALUE` | Keep only rows where column `COL` equals `VALUE` (exact, case-sensitive); repeatable, rows must match all filters. Works for CSV, `.xlsx`, and `--to-csv`; runs before `--columns` and `--limit`/`--offset`. |
 | `--rename OLD=NEW,...` | Rename columns in the output (`--rename name=full_name,age=years`); repeatable, every occurrence accumulates. Applies after `--filter`/`--columns` (which use the original names) and before `--nested`; in `--to-csv` mode the new names become the CSV header. Renaming one column twice, renaming to an existing name, or two columns to the same name is an error. |
 | `--sort-by COLUMN` | Sort rows by this column before output (ascending, stable; numbers sort numerically, strings as text; null sorts first). Runs after `--filter` and before `--columns`/`--rename`/`--limit`/`--offset`. |
-| `--group-by COLUMN` | Group the output rows by this column: emit a JSON object mapping each distinct value to its rows (keys in first-seen order; empty/missing values group under `""`). Runs after `--filter`/`--sort-by` and before `--columns`/`--rename`/`--nested`; the `--limit`/`--offset` window counts flat rows before grouping. CSV → JSON only. |
+| `--group-by COLUMN` | Group the output rows by this column: emit a JSON object mapping each distinct value to its rows (keys in first-seen order; empty/missing values group under `""`). Runs after `--filter`/`--sort-by` and before `--columns`/`--rename`/`--nested`; the `--limit`/`--offset` window counts flat rows before grouping. CSV → JSON only, except as the `--aggregate` grouping key (flat rows per group). |
 | `--dedupe` | Drop exact duplicate rows, keeping the first occurrence (type-sensitive: `1`, `1.0`, `true`, `"1"` differ). Works for CSV, `.xlsx`, and `--to-csv`; runs after `--fill-missing`/`--filter`/`--sort-by`/`--columns`/`--rename` and before `--limit`/`--offset`/`--nested`/`--group-by`/`--stats`. Removed count goes to stderr (and a `"deduped"` field with `--stats`). |
 | `--fill-missing VALUE` | CSV → JSON: replace every empty cell with `VALUE`, inferred like a cell (`0` → number, `N/A` → string; literal with `--no-infer`). Runs before `--filter`/`--sort-by`/`--group-by`/`--columns`/`--rename`/`--nested`/`--stats`. Not valid with `--to-csv`. |
 | `--stats` | CSV → JSON: emit a row/column summary instead of the rows (row count; per column: type, non-null/null counts, distinct count, and min/max/mean for numeric columns). Applies after `--filter`/`--sort-by`/`--columns`/`--rename`/`--limit`/`--offset`, under the output column names. Not valid with `--to-csv`, `--nested`, `--group-by`, or `--transpose`. |
 | `--transpose` | Flip the final table: each original column becomes one output row `{"column": name, "row_1": ..., "row_2": ...}` (CSV/`.xlsx` → JSON) or one CSV line under a `column,row_1,row_2,...` header (`--to-csv`). Runs last, after `--fill-missing`/`--filter`/`--sort-by`/`--columns`/`--rename`/`--dedupe` and `--limit`/`--offset`; ragged rows pad with `null`/empty; with no surviving rows the output still lists one row per original column. Not valid with `--nested`, `--group-by`, or `--stats`. |
 | `--pivot INDEX,COLUMN,VALUE` | Spread a long table wide: distinct INDEX values become rows, distinct COLUMN values become columns (named by rendered text, like `--group-by` keys), crossing cells hold VALUE, missing combinations pad with `null`. A duplicate (INDEX, COLUMN) pair — or a COLUMN value colliding with the INDEX name — is an error (exit 2), never an overwrite/aggregation; other columns are ignored. Works for CSV, `.xlsx`, and `--to-csv`; reshapes mid-pipeline (`--fill-missing`/`--filter`/`--sort-by` name the original columns, `--columns`/`--rename`/`--group-by`/`--dedupe`/`--limit`/`--offset`/`--nested`/`--stats`/`--transpose` name the pivoted ones). Not valid with `--unpivot`. |
 | `--unpivot ID[,ID...]` | Melt a wide table long: keep the ID columns, turn every other column into `{"variable": name, "value": cell}` rows (null cells included). At least one column must be left to melt; an ID column named `variable`/`value` is an error. Works for CSV, `.xlsx`, and `--to-csv`; reshapes mid-pipeline like `--pivot`. Not valid with `--pivot`. |
+| `--aggregate COL:FUNC` | Collapse the table to aggregates (`FUNC` = `sum`/`avg`/`min`/`max`/`count`), repeatable, one `COL_FUNC` column per spec. Single output row, or with `--group-by` one flat row per group (group column first, first-seen order; also valid with `--to-csv`, and lifts the `--stats`/`--transpose` bans on `--group-by`). `count` counts non-empty cells of any type; numeric functions skip empty cells, accept numeric strings, and error (exit 2) on non-numeric/boolean cells, unknown columns/functions, and repeated output columns. Works for CSV, `.xlsx`, and `--to-csv`; runs after `--fill-missing`/`--filter`/`--sort-by`/`--pivot`/`--unpivot`/`--rolling`; `--columns`/`--rename`/`--dedupe`/`--limit`/`--offset`/`--nested`/`--stats`/`--transpose` name the aggregated columns. |
+| `--rolling COL:WINDOW:FUNC` | Append a `COL_rolling_WINDOW_FUNC` column: `FUNC` (`sum`/`avg`/`min`/`max`/`count`) over the trailing `WINDOW` rows ending at each row (partial windows at the start). Repeatable; later specs may name an earlier rolling column. With `--group-by` windows never cross a group boundary. Empty cells are skipped; non-numeric cells, unknown columns/functions, non-positive windows, and generated-name collisions are exit 2. Works for CSV, `.xlsx`, and `--to-csv`; runs after `--fill-missing`/`--filter`/`--sort-by`/`--pivot`/`--unpivot`, before `--aggregate` and `--columns`/`--rename`/`--dedupe`/`--limit`/`--offset`/`--nested`/`--stats`/`--transpose`. |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 
@@ -600,6 +678,15 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
   yourself (rename the original columns with `--rename` first if
   the `column` values need different names). Transposing twice
   does not restore the original table.
+- **`--aggregate`/`--rolling` have five functions and fixed
+  names.** Only `sum`/`avg`/`min`/`max`/`count` — no median,
+  distinct-count, or first/last — and the output columns are
+  always `COL_FUNC` / `COL_rolling_WINDOW_FUNC` (rename them with
+  `--rename` afterwards). Rolling windows are row-count windows
+  in the current row order, not time-based; sort first if order
+  matters. A column name containing `:` works (specs split from
+  the right), but one ending in `:sum`-like text is ambiguous in
+  the same way.
 - **`--pivot` never aggregates.** A duplicate (INDEX, COLUMN) pair
   is an error (exit 2), even for byte-identical rows — filter the
   input down to one row per pair or pick a finer INDEX. INDEX and
