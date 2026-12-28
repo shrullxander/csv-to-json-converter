@@ -13,6 +13,8 @@ Usage:
                             [--unpivot ID[,ID...]]
                             [--aggregate COL:FUNC ...]
                             [--rolling COL:WINDOW:FUNC ...]
+                            [--join other.csv --on COLUMN
+                             [--join-type inner|left|right|full]]
     python csv_to_json.py input.xlsx [--sheet NAME] [--out output.json]
                             [--no-infer] [--limit N] [--offset N] [--nested]
                             [--filter COL=VALUE ...] [--transpose]
@@ -247,6 +249,36 @@ aggregated/rolled columns. In particular --limit/--offset count
 aggregated rows, while rolling is computed over every surviving
 row before the window selects from it.
 
+--join FILE --on COLUMN joins a second table onto the input by a
+key column present under the same name in both. The input (left)
+may be CSV or .xlsx; FILE (right) may be CSV (its delimiter is
+auto-detected independently — --delimiter names the left file
+only) or .xlsx (its active sheet; --sheet names the left file
+only). --join-type is inner (default: only matching pairs), left
+(every left row, unmatched right fields empty), right (every
+right row, unmatched left fields empty, appended after the
+matched rows in right-file order), or full (both). Rows keep
+left-file order; duplicate keys on either side produce every
+pairing (cartesian, like SQL), matches in right-file order. Keys
+match as rendered text, like --group-by keys, so 36 matches "36",
+true matches "true", and an empty key matches an empty key; the
+output key keeps the left value (the right value for an unmatched
+right row). Output columns are the left columns in order, then
+the right columns except the key; a right column whose name the
+left already has gains a "_right" suffix (repeated until unique,
+so "name" can become "name_right_right"). Type inference (or
+--no-infer) applies to both files alike, and unmatched fields are
+null ("" with --no-infer). The join runs right after reading,
+before everything else, so --fill-missing (which also fills
+unmatched fields), --filter, --sort-by, --pivot/--unpivot,
+--rolling/--aggregate, --group-by, --columns, --rename,
+--dedupe, --limit/--offset, --nested, --stats, and --transpose
+all name and shape the joined table. A key column missing from
+either file, --join without --on (or vice versa), --join-type
+without --join, a repeated --join/--on/--join-type, a JSON join
+file, and --join with --to-csv are usage errors (exit 2); an
+unreadable or malformed join file is a clean error (exit 1).
+
 --stats replaces the row output with a summary of the rows that
 would have been output: {"rows": N, "columns": {name: {...}}}, one
 entry per column (in output order) with its type ("string",
@@ -297,7 +329,7 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 
 #: Delimiters the auto-detector considers (CSV -> JSON, no --delimiter given).
 _CANDIDATE_DELIMITERS = (",", ";", "\t")
@@ -316,6 +348,13 @@ class PivotConflictError(ConversionError):
     INDEX field name). Reported like a usage error (exit 2): the
     requested pivot cannot represent the table as specified, and
     silently overwriting or aggregating a cell would lose data."""
+
+
+class JoinError(ConversionError):
+    """A --join key column missing from either file. Reported
+    like a usage error (exit 2), like PivotConflictError: the
+    requested join cannot be formed as specified, and guessing a
+    different key would silently join on the wrong column."""
 
 
 class AggregationError(ConversionError):
@@ -818,6 +857,97 @@ def pivot_rows(rows: list[dict], index: str, column: str,
         for index_key in index_order
     ]
     return pivoted, [index, *column_order]
+
+
+#: Join types --join-type accepts.
+_JOIN_TYPES = ("inner", "left", "right", "full")
+
+
+def join_rows(left_rows: list[dict], left_columns: list[str],
+              right_rows: list[dict], right_columns: list[str],
+              on: str, join_type: str = "inner", empty=None
+              ) -> tuple[list[dict], list[str]]:
+    """Join two tables on a shared key column (--join FILE --on COL).
+
+    ``[{"id": 1, "name": "Ada"}]`` joined with
+    ``[{"id": 1, "city": "Paris"}]`` on ``id`` becomes
+    ``[{"id": 1, "name": "Ada", "city": "Paris"}]``. Output
+    columns are the left columns in order, then the right columns
+    except the key; a right column whose name is already taken
+    gains a ``"_right"`` suffix, repeated until unique (the left
+    may itself hold both ``name`` and ``name_right``). Keys match
+    as rendered text (see _group_key), so 36 matches "36", true
+    matches "true", and an empty key matches an empty key; the
+    output key keeps the left row's value, or the right row's for
+    an unmatched right row. Duplicate keys produce every pairing
+    (cartesian, like SQL): left rows in order, each row's matches
+    in right-file order. *join_type* inner keeps only pairings;
+    left also keeps unmatched left rows (right fields *empty*);
+    right/full also append unmatched right rows after the paired
+    rows, in right-file order, with left fields *empty* (full
+    keeps unmatched rows from both sides). *empty* is the
+    unmatched-field value: None with inference on, "" with
+    --no-infer, matching how each reader spells an empty cell.
+    Returns ``(rows, output_columns)`` — the columns are known
+    even when either side has no rows. Raises JoinError (exit 2)
+    when *on* is missing from either side, naming that side's
+    available columns.
+    """
+    if on not in left_columns:
+        raise JoinError(
+            "--on names unknown column: " + on
+            + "; available columns in the input file: "
+            + ", ".join(left_columns)
+        )
+    if on not in right_columns:
+        raise JoinError(
+            "--on names unknown column: " + on
+            + "; available columns in the --join file: "
+            + ", ".join(right_columns)
+        )
+    # Right output names, suffixed until unique against the left
+    # columns and the right names already assigned.
+    taken = set(left_columns)
+    right_names: dict[str, str] = {}
+    for column in right_columns:
+        if column == on:
+            continue
+        name = column
+        while name in taken:
+            name += "_right"
+        right_names[column] = name
+        taken.add(name)
+    output_columns = [*left_columns, *right_names.values()]
+    # Index the right rows by rendered key, keeping file order
+    # within each key so duplicate pairings are deterministic.
+    right_by_key: dict[str, list[int]] = {}
+    for i, row in enumerate(right_rows):
+        right_by_key.setdefault(_group_key(row.get(on)), []).append(i)
+    matched_right: set[int] = set()
+    joined: list[dict] = []
+    for left in left_rows:
+        matches = right_by_key.get(_group_key(left.get(on)), [])
+        if not matches and join_type in ("left", "full"):
+            joined.append(
+                {**{c: left.get(c) for c in left_columns},
+                 **{name: empty for name in right_names.values()}})
+        for i in matches:
+            matched_right.add(i)
+            right = right_rows[i]
+            joined.append(
+                {**{c: left.get(c) for c in left_columns},
+                 **{name: right.get(column)
+                    for column, name in right_names.items()}})
+    if join_type in ("right", "full"):
+        for i, right in enumerate(right_rows):
+            if i in matched_right:
+                continue
+            row = {c: empty for c in left_columns}
+            row[on] = right.get(on)
+            row.update({name: right.get(column)
+                        for column, name in right_names.items()})
+            joined.append(row)
+    return joined, output_columns
 
 
 #: Functions --aggregate/--rolling accept.
@@ -1943,6 +2073,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "over every surviving row, then the window selects)",
     )
     parser.add_argument(
+        "--join", metavar="FILE", action="append", default=None,
+        help="join a second table onto the input by a shared key "
+             "column (see --on): FILE is CSV (its delimiter is "
+             "auto-detected independently; --delimiter names the "
+             "input only) or .xlsx (its active sheet; --sheet "
+             "names the input only); the join runs right after "
+             "reading, so --fill-missing/--filter/--sort-by/"
+             "--pivot/--unpivot/--rolling/--aggregate/--group-by/"
+             "--columns/--rename/--dedupe/--limit/--offset/"
+             "--nested/--stats/--transpose all name and shape the "
+             "joined table; output columns are the input columns, "
+             "then the join file's columns except the key, with "
+             "a \"_right\" suffix on a name the input already has; "
+             "not valid with --to-csv; one --join only",
+    )
+    parser.add_argument(
+        "--on", metavar="COLUMN", action="append", default=None,
+        help="the --join key column, present under this name in "
+             "both files (a name missing from either is an error, "
+             "exit 2); keys match as rendered text, like "
+             "--group-by keys (36 matches \"36\", an empty key "
+             "matches an empty key), and duplicate keys produce "
+             "every pairing (cartesian, like SQL)",
+    )
+    parser.add_argument(
+        "--join-type", metavar="TYPE", action="append", default=None,
+        help="how --join treats unmatched rows: inner (default, "
+             "only matching pairs), left (keep every input row, "
+             "unmatched join fields empty), right (keep every "
+             "join-file row, appended after the pairs in file "
+             "order), or full (keep unmatched rows from both)",
+    )
+    parser.add_argument(
         "--sheet", metavar="NAME", default=None,
         help=".xlsx input: read this sheet instead of the active sheet",
     )
@@ -1956,6 +2119,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     if args.delimiter is not None and len(args.delimiter) != 1:
         parser.error("--delimiter must be exactly one character")
+    if args.delimiter in ('"', "\r", "\n"):
+        # The quote character and the line terminators cannot be
+        # delimiters: --to-csv with --delimiter '"' (or a newline)
+        # used to exit 0 writing unparseable CSV (the delimiter
+        # was also the quoting/row-terminating character), and
+        # CSV input with --delimiter '"' silently read a plain
+        # file as one merged column (v1.17.0 fix).
+        parser.error("--delimiter must not be the quote character "
+                     "or a line terminator (got "
+                     f"{args.delimiter!r})")
     if args.indent < 0:
         parser.error("--indent must be 0 or greater")
     if args.limit is not None and args.limit < 0:
@@ -2140,6 +2313,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.rename = mapping
     else:
         args.rename = None
+    # --join/--on/--join-type are single-use: collected with
+    # action="append" so a repeat is an error here instead of
+    # silently replacing the first occurrence.
+    for flag, values in (("--join", args.join), ("--on", args.on),
+                         ("--join-type", args.join_type)):
+        if values is not None and len(values) > 1:
+            parser.error(f"{flag} may be given only once "
+                         "(one join per run)")
+    join_type_given = args.join_type is not None
+    args.join = args.join[0] if args.join else None
+    args.on = args.on[0] if args.on else None
+    args.join_type = (args.join_type[0].strip().lower()
+                      if args.join_type else "inner")
+    if args.join is None and args.on is not None:
+        parser.error("--on only applies with --join FILE")
+    if args.join is None and join_type_given:
+        parser.error("--join-type only applies with --join FILE")
+    if args.join is not None and args.on is None:
+        parser.error("--join needs --on COLUMN (the key column "
+                     "present in both files)")
+    if args.join_type not in _JOIN_TYPES:
+        parser.error("--join-type must be one of "
+                     + "/".join(_JOIN_TYPES)
+                     + f" (got {args.join_type!r})")
+    if args.join is not None and args.to_csv:
+        parser.error("--join only applies to CSV -> JSON, "
+                     "not --to-csv")
+    if args.join is not None \
+            and args.join.lower().endswith(".json"):
+        parser.error("--join needs a CSV (or .xlsx) file, "
+                     "not JSON")
     is_xlsx = args.input.lower().endswith(".xlsx")
     if is_xlsx and args.to_csv:
         parser.error("--to-csv needs a JSON file; .xlsx input is "
@@ -2280,23 +2484,64 @@ def main(argv: list[str] | None = None) -> int:
             reshaping = (args.pivot is not None
                          or args.unpivot is not None
                          or args.aggregate is not None
-                         or args.rolling is not None)
+                         or args.rolling is not None
+                         or args.join is not None)
+            # With --join, --filter/--sort-by also name the joined
+            # columns (they may name a join-file column), so their
+            # validation is deferred until after the join too;
+            # without it they keep naming the original columns,
+            # even under --pivot/--unpivot.
             if in_path.suffix.lower() == ".xlsx":
                 rows, header = _read_xlsx_table(
                     in_path, args.sheet, infer=not args.no_infer,
                     columns=None if reshaping else args.columns,
-                    filters=args.filters,
-                    sort_by=args.sort_by,
+                    filters=None if args.join else args.filters,
+                    sort_by=None if args.join else args.sort_by,
                     group_by=None if reshaping else args.group_by,
                     rename=None if reshaping else args.rename)
             else:
                 rows, header = _read_csv_table(
                     in_path, args.delimiter, infer=not args.no_infer,
                     columns=None if reshaping else args.columns,
-                    filters=args.filters,
-                    sort_by=args.sort_by,
+                    filters=None if args.join else args.filters,
+                    sort_by=None if args.join else args.sort_by,
                     group_by=None if reshaping else args.group_by,
                     rename=None if reshaping else args.rename)
+            if args.join is not None:
+                # The join runs first, right after reading, so
+                # every later flag names the joined table. The
+                # join file is read like the input (same inference
+                # setting) but independently: a CSV join file's
+                # delimiter is auto-detected (--delimiter names
+                # the input only) and an .xlsx join file reads
+                # its active sheet (--sheet names the input only).
+                join_path = Path(args.join)
+                if not join_path.is_file():
+                    raise ConversionError(
+                        f"--join file not found: {args.join}")
+                try:
+                    if join_path.suffix.lower() == ".xlsx":
+                        right_rows, right_header = _read_xlsx_table(
+                            join_path, None,
+                            infer=not args.no_infer)
+                    else:
+                        right_rows, right_header = _read_csv_table(
+                            join_path, None,
+                            infer=not args.no_infer)
+                except ConversionError as exc:
+                    raise ConversionError(
+                        f"--join file: {exc}") from exc
+                rows, header = join_rows(
+                    rows, header, right_rows, right_header,
+                    args.on, args.join_type,
+                    empty="" if args.no_infer else None)
+                # --filter/--sort-by name joined columns; validate
+                # against the joined header so an unknown name
+                # errors even when the join produced no rows.
+                if args.filters is not None:
+                    _validate_filters(args.filters, header)
+                if args.sort_by is not None:
+                    _validate_sort_by(args.sort_by, header)
             if args.fill_missing is not None:
                 # Filling runs first, right after reading: the fill
                 # value is inferred like a cell (or kept literal
@@ -2475,9 +2720,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.nested:
                     rows = nest_rows(rows)
                 write_json(rows, out_path, args.indent)
-    except (PivotConflictError, AggregationError) as exc:
+    except (PivotConflictError, AggregationError, JoinError) as exc:
         # A duplicate (INDEX, COLUMN) pair / index-name collision,
-        # or an --aggregate/--rolling spec/data conflict: the
+        # an --aggregate/--rolling spec/data conflict, or a
+        # --join key column missing from either file: the
         # requested reshape cannot represent the table, reported
         # as a usage error (exit 2) like other flag-shape problems.
         print(f"error: {exc}", file=sys.stderr)

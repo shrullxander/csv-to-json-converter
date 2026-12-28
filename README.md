@@ -4,6 +4,26 @@ A small command-line tool that converts CSV to JSON and JSON back to
 CSV, with sensible type inference. It also reads Excel `.xlsx` files
 (needs the optional `openpyxl` package).
 
+## What's new in 1.17.0
+
+- `--join FILE --on COLUMN` joins a second table onto the input
+  by a shared key column, with `--join-type inner` (default),
+  `left`, `right`, or `full`. The input may be CSV or `.xlsx`;
+  `FILE` may be CSV (delimiter auto-detected independently) or
+  `.xlsx` (active sheet). Duplicate keys produce every pairing
+  (cartesian, like SQL), keys match as rendered text (`36`
+  matches `"36"`, an empty key matches an empty key), and a
+  right column whose name the input already has gains a
+  `_right` suffix. The join runs right after reading, so every
+  other flag names and shapes the joined table. A key column
+  missing from either file is a usage error (exit 2). See
+  "Join two tables" below.
+- `--delimiter` quote/newline fix: `--delimiter '"'` (or a line
+  terminator) used to exit 0 — `--to-csv` wrote unparseable CSV
+  (the delimiter was also the quoting/row-terminating
+  character) and CSV input silently merged every column into
+  one. Both are usage errors (exit 2) now.
+
 ## What's new in 1.16.0
 
 - `--aggregate COL:FUNC` (repeatable; `sum`/`avg`/`min`/`max`/
@@ -400,6 +420,54 @@ aggregates can name `variable`/`value` or a pivoted column),
 computed over every surviving row before the window selects from
 it.
 
+Join two tables on a key column:
+
+```bash
+python csv_to_json.py people.csv --join scores.csv --on id
+python csv_to_json.py people.csv --join scores.csv --on id --join-type left
+python csv_to_json.py people.xlsx --join scores.csv --on id --filter score=8
+```
+
+`--join FILE --on COLUMN` joins a second table onto the input by
+a key column present under the same name in both files. The input
+may be CSV or `.xlsx`; `FILE` may be CSV or `.xlsx` (its active
+sheet — `--sheet` names the input only, and a CSV join file's
+delimiter is auto-detected independently, since `--delimiter`
+names the input only). Type inference (or `--no-infer`) applies
+to both files alike.
+
+`--join-type` decides what happens to unmatched rows: `inner`
+(the default) keeps only matching pairs; `left` keeps every
+input row, with unmatched join fields `null` (`""` with
+`--no-infer`); `right` keeps every join-file row, appended after
+the pairs in file order with the input fields empty; `full`
+keeps unmatched rows from both sides. Rows otherwise keep input
+order, and duplicate keys on either side produce **every**
+pairing (cartesian, like SQL), each row's matches in join-file
+order.
+
+Keys match as rendered text, like `--group-by` keys: `36`
+matches `"36"`, `true` matches `"true"`, and an empty key matches
+an empty key. The output key keeps the input row's value (the
+join row's, for an unmatched right/full row). Output columns are
+the input columns in order, then the join file's columns except
+the key; a join column whose name the input already has gains a
+`_right` suffix, repeated until unique (`name` → `name_right`,
+or `name_right_right` when both are taken).
+
+The join runs **right after reading**, before everything else, so
+`--fill-missing` (which also fills unmatched fields), `--filter`,
+`--sort-by`, `--pivot`/`--unpivot`, `--rolling`/`--aggregate`,
+`--group-by`, `--columns`, `--rename`, `--dedupe`,
+`--limit`/`--offset`, `--nested`, `--stats`, and `--transpose`
+all name and shape the joined table — you can filter or sort on
+a join-file column, and `--limit` counts joined rows. A key
+column missing from either file, `--join` without `--on` (or
+vice versa), `--join-type` without `--join`, a repeated
+`--join`/`--on`/`--join-type`, a JSON join file, and `--join`
+with `--to-csv` are usage errors (exit 2); an unreadable or
+malformed join file is a clean error (exit 1). One join per run.
+
 Summarise a file instead of converting it:
 
 ```bash
@@ -615,6 +683,9 @@ diff data.csv back.csv   # identical for plain values
 | `--unpivot ID[,ID...]` | Melt a wide table long: keep the ID columns, turn every other column into `{"variable": name, "value": cell}` rows (null cells included). At least one column must be left to melt; an ID column named `variable`/`value` is an error. Works for CSV, `.xlsx`, and `--to-csv`; reshapes mid-pipeline like `--pivot`. Not valid with `--pivot`. |
 | `--aggregate COL:FUNC` | Collapse the table to aggregates (`FUNC` = `sum`/`avg`/`min`/`max`/`count`), repeatable, one `COL_FUNC` column per spec. Single output row, or with `--group-by` one flat row per group (group column first, first-seen order; also valid with `--to-csv`, and lifts the `--stats`/`--transpose` bans on `--group-by`). `count` counts non-empty cells of any type; numeric functions skip empty cells, accept numeric strings, and error (exit 2) on non-numeric/boolean cells, unknown columns/functions, and repeated output columns. Works for CSV, `.xlsx`, and `--to-csv`; runs after `--fill-missing`/`--filter`/`--sort-by`/`--pivot`/`--unpivot`/`--rolling`; `--columns`/`--rename`/`--dedupe`/`--limit`/`--offset`/`--nested`/`--stats`/`--transpose` name the aggregated columns. |
 | `--rolling COL:WINDOW:FUNC` | Append a `COL_rolling_WINDOW_FUNC` column: `FUNC` (`sum`/`avg`/`min`/`max`/`count`) over the trailing `WINDOW` rows ending at each row (partial windows at the start). Repeatable; later specs may name an earlier rolling column. With `--group-by` windows never cross a group boundary. Empty cells are skipped; non-numeric cells, unknown columns/functions, non-positive windows, and generated-name collisions are exit 2. Works for CSV, `.xlsx`, and `--to-csv`; runs after `--fill-missing`/`--filter`/`--sort-by`/`--pivot`/`--unpivot`, before `--aggregate` and `--columns`/`--rename`/`--dedupe`/`--limit`/`--offset`/`--nested`/`--stats`/`--transpose`. |
+| `--join FILE` | Join a second table (CSV with auto-detected delimiter, or `.xlsx` active sheet) onto the input by the `--on` key column; runs right after reading, so all other flags name the joined table; output columns are the input's, then the join file's except the key, with a `_right` suffix on name collisions. CSV → JSON only; one join per run. |
+| `--on COLUMN` | The `--join` key column, present under this name in both files (missing from either: exit 2). Keys match as rendered text (`36` = `"36"`, empty = empty); duplicate keys are cartesian. |
+| `--join-type TYPE` | `inner` (default, only pairs), `left` (keep every input row), `right` (keep every join-file row, appended after the pairs), or `full` (keep unmatched from both); unmatched fields are `null` (`""` with `--no-infer`). |
 | `--sheet NAME` | `.xlsx` input: read this sheet instead of the active sheet. |
 | `--version` | Print version and exit. |
 
@@ -700,6 +771,15 @@ Use `--no-infer` when your data must stay strings — e.g. ZIP codes like
   limit in the JSON decoder/encoder; both used to crash with an
   uncaught `RecursionError` traceback and are clean errors now
   (v1.15.0 fix). Ordinary nesting (hundreds of levels) is fine.
+- **`--join` is one same-name key, text-matched.** The key column
+  must carry the same name in both files (rename one side first
+  if it does not), keys match as rendered text (so `36` joins
+  `"36"` and an empty key joins an empty key, unlike SQL
+  `NULL`), duplicate keys multiply rows cartesian-style, and
+  only one join runs per invocation. The quote character and
+  line terminators cannot be `--delimiter` values (v1.17.0 fix:
+  they used to produce unparseable `--to-csv` output and
+  silently merge CSV input columns).
 - **UTF-8 only.** Input is read as UTF-8 (a BOM is tolerated). Other
   encodings (e.g. Latin-1, UTF-16) are not supported.
 - **Quoting follows Python's `csv` module** (RFC 4180 style). Exotic quoting

@@ -2879,5 +2879,262 @@ class DeepNestingTests(unittest.TestCase):
         self.assertEqual(out.splitlines()[0], "a")
 
 
+class JoinTests(unittest.TestCase):
+    """--join FILE --on COLUMN (v1.17.0): join a second CSV/.xlsx
+    table onto the input by a shared key column, inner/left/
+    right/full, duplicate keys cartesian, name collisions
+    suffixed "_right", keys matched as rendered text. Runs right
+    after reading, so every later flag names the joined table.
+    Plus the v1.17.0 --delimiter fix: the quote character and
+    line terminators are rejected (exit 2) instead of producing
+    unparseable CSV / silently merging input columns."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.people = self.dir / "people.csv"
+        self.people.write_text(
+            "id,name,city\n1,Ada,Paris\n2,Grace,Oslo\n3,Alan,\n",
+            encoding="utf-8")
+        # Semicolon-delimited: the join file's delimiter is
+        # auto-detected independently of the input's.
+        self.scores = self.dir / "scores.csv"
+        self.scores.write_text(
+            "id;city;score\n1;Paris;9.5\n1;Lyon;8\n4;Rome;7\n",
+            encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _json(self, path, *extra):
+        code, out, err = run_cli(str(path), *extra)
+        self.assertEqual(code, 0, msg=err)
+        return json.loads(out)
+
+    def _join(self, *extra):
+        return self._json(self.people, "--join", str(self.scores),
+                          "--on", "id", *extra)
+
+    def test_inner_join_collision_suffix_and_cartesian(self):
+        rows = self._join()
+        # Inner: only id 1 matches; its two right rows both pair
+        # (duplicate keys are cartesian, right-file order). The
+        # right "city" collides with the left one -> city_right;
+        # types are inferred on both sides (score 9.5/8 numeric).
+        self.assertEqual(rows, [
+            {"id": 1, "name": "Ada", "city": "Paris",
+             "city_right": "Paris", "score": 9.5},
+            {"id": 1, "name": "Ada", "city": "Paris",
+             "city_right": "Lyon", "score": 8},
+        ])
+        self.assertEqual(list(rows[0]),
+                         ["id", "name", "city", "city_right", "score"])
+
+    def test_left_right_full_unmatched_rows(self):
+        left = self._join("--join-type", "left")
+        self.assertEqual([r["id"] for r in left], [1, 1, 2, 3])
+        self.assertEqual(left[2], {"id": 2, "name": "Grace",
+                                   "city": "Oslo",
+                                   "city_right": None, "score": None})
+        right = self._join("--join-type", "RIGHT")
+        # Unmatched right rows append after the pairs, left
+        # fields null, key from the right row.
+        self.assertEqual([r["id"] for r in right], [1, 1, 4])
+        self.assertEqual(right[2], {"id": 4, "name": None,
+                                    "city": None,
+                                    "city_right": "Rome", "score": 7})
+        full = self._join("--join-type", "full")
+        self.assertEqual([r["id"] for r in full], [1, 1, 2, 3, 4])
+
+    def test_no_infer_empty_fields_and_keys(self):
+        rows = self._join("--join-type", "left", "--no-infer")
+        self.assertEqual(rows[0]["id"], "1")
+        self.assertEqual(rows[0]["score"], "9.5")
+        # Unmatched fields are "" with --no-infer, like an empty
+        # cell, not null.
+        self.assertEqual(rows[2]["score"], "")
+        self.assertEqual(rows[2]["city_right"], "")
+
+    def test_suffix_repeats_until_unique(self):
+        left = self.dir / "left.csv"
+        left.write_text("id,name,name_right\n1,Ada,x\n",
+                        encoding="utf-8")
+        right = self.dir / "right.csv"
+        right.write_text("id,name,name_right\n1,Bob,y\n",
+                         encoding="utf-8")
+        rows = self._json(left, "--join", str(right), "--on", "id")
+        self.assertEqual(rows, [{"id": 1, "name": "Ada",
+                                 "name_right": "x",
+                                 "name_right_right": "Bob",
+                                 "name_right_right_right": "y"}])
+
+    def test_empty_key_matches_empty_key(self):
+        left = self.dir / "left.csv"
+        left.write_text("id,name\n,Ada\n1,Grace\n", encoding="utf-8")
+        right = self.dir / "right.csv"
+        right.write_text("id,city\n,Paris\n2,Oslo\n",
+                         encoding="utf-8")
+        rows = self._json(left, "--join", str(right), "--on", "id")
+        self.assertEqual(rows, [{"id": None, "name": "Ada",
+                                 "city": "Paris"}])
+
+    def test_missing_key_column_is_exit_2(self):
+        code, out, err = run_cli(str(self.people), "--join",
+                                 str(self.scores), "--on", "nope")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("available columns in the input file", err)
+        self.assertEqual(out, "")
+        other = self.dir / "other.csv"
+        other.write_text("code,city\n1,Paris\n", encoding="utf-8")
+        code, out, err = run_cli(str(self.people), "--join",
+                                 str(other), "--on", "id")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("available columns in the --join file", err)
+
+    def test_join_usage_errors_are_exit_2(self):
+        cases = [
+            (str(self.people), "--on", "id"),
+            (str(self.people), "--join-type", "left"),
+            (str(self.people), "--join-type", "inner"),
+            (str(self.people), "--join", str(self.scores)),
+            (str(self.people), "--join", str(self.scores),
+             "--on", "id", "--join-type", "outer"),
+            (str(self.people), "--join", str(self.scores),
+             "--join", str(self.scores), "--on", "id"),
+            (str(self.people), "--join", str(self.scores),
+             "--on", "id", "--on", "id"),
+            (str(self.people), "--join", str(self.scores),
+             "--on", "id", "--join-type", "left",
+             "--join-type", "left"),
+            (str(self.people), "--join", "data.json", "--on", "id"),
+        ]
+        for argv in cases:
+            code, out, err = run_cli(*argv)
+            self.assertEqual(code, 2, msg=f"{argv}: {err}")
+            self.assertEqual(out, "")
+        path = self.dir / "data.json"
+        path.write_text('[{"id": 1}]\n', encoding="utf-8")
+        code, _, err = run_cli(str(path), "--to-csv", "--join",
+                               str(self.scores), "--on", "id")
+        self.assertEqual(code, 2, msg=err)
+        self.assertIn("--join only applies to CSV -> JSON", err)
+
+    def test_join_file_problems_are_exit_1(self):
+        code, _, err = run_cli(str(self.people), "--join",
+                               str(self.dir / "missing.csv"),
+                               "--on", "id")
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("--join file not found", err)
+        bad = self.dir / "bad.csv"
+        bad.write_text("id,city\n1,Paris,extra\n", encoding="utf-8")
+        code, _, err = run_cli(str(self.people), "--join", str(bad),
+                               "--on", "id")
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("--join file:", err)
+
+    def test_composes_with_pipeline_flags(self):
+        # --filter/--sort-by/--columns/--rename name joined
+        # columns, including join-file and suffixed ones.
+        rows = self._join("--filter", "score=8",
+                          "--columns", "name,city_right",
+                          "--rename", "city_right=alt_city")
+        self.assertEqual(rows, [{"name": "Ada", "alt_city": "Lyon"}])
+        rows = self._join("--join-type", "left",
+                          "--sort-by", "score", "--limit", "2")
+        # Null scores sort first; the window counts joined rows.
+        self.assertEqual([r["id"] for r in rows], [2, 3])
+        rows = self._join("--offset", "1")
+        self.assertEqual([r["city_right"] for r in rows], ["Lyon"])
+        # --fill-missing fills unmatched join fields too.
+        rows = self._join("--join-type", "left",
+                          "--fill-missing", "0", "--filter", "id=2")
+        self.assertEqual(rows[0]["score"], 0)
+        # --group-by and --aggregate see the joined table.
+        grouped = self._join("--group-by", "city_right",
+                             "--columns", "name")
+        self.assertEqual(grouped, {"Paris": [{"name": "Ada"}],
+                                   "Lyon": [{"name": "Ada"}]})
+        rows = self._join("--aggregate", "score:sum")
+        self.assertEqual(rows, [{"score_sum": 17.5}])
+        # --dedupe and --nested likewise.
+        rows = self._join("--columns", "name", "--dedupe")
+        self.assertEqual(rows, [{"name": "Ada"}])
+        # --stats summarises joined columns; an empty join still
+        # names them (known from the two headers).
+        stats = self._join("--filter", "name=Nobody", "--stats")
+        self.assertEqual(stats["rows"], 0)
+        self.assertEqual(list(stats["columns"]),
+                         ["id", "name", "city", "city_right", "score"])
+        # Unknown joined-column names error even on empty joins.
+        code, _, err = run_cli(str(self.people), "--join",
+                               str(self.scores), "--on", "id",
+                               "--filter", "nope=1")
+        self.assertEqual(code, 1, msg=err)
+        self.assertIn("city_right", err)
+
+    def test_header_only_sides(self):
+        empty_right = self.dir / "empty.csv"
+        empty_right.write_text("id,city,score\n", encoding="utf-8")
+        rows = self._json(self.people, "--join", str(empty_right),
+                          "--on", "id", "--join-type", "left")
+        self.assertEqual(len(rows), 3)
+        self.assertIsNone(rows[0]["score"])
+        rows = self._json(self.people, "--join", str(empty_right),
+                          "--on", "id")
+        self.assertEqual(rows, [])
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+    def test_xlsx_on_either_side(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["id", "score"])
+        ws.append([1, 9.5])
+        ws.append([2, 7])
+        book = self.dir / "scores.xlsx"
+        wb.save(book)
+        # CSV input joined with an .xlsx file (active sheet).
+        rows = self._json(self.people, "--join", str(book),
+                          "--on", "id")
+        self.assertEqual([(r["name"], r["score"]) for r in rows],
+                         [("Ada", 9.5), ("Grace", 7)])
+        # .xlsx input joined with a CSV file.
+        rows = self._json(book, "--join", str(self.people),
+                          "--on", "id")
+        self.assertEqual([(r["name"], r["score"]) for r in rows],
+                         [("Ada", 9.5), ("Grace", 7)])
+
+    def test_unit_join_rows_text_keys(self):
+        # Keys match as rendered text: 36 == "36", True == "true".
+        rows, columns = csv_to_json.join_rows(
+            [{"id": 36, "a": 1}, {"id": True, "a": 2}], ["id", "a"],
+            [{"id": "36", "b": 3}, {"id": "true", "b": 4}],
+            ["id", "b"], "id")
+        self.assertEqual(columns, ["id", "a", "b"])
+        self.assertEqual(rows, [{"id": 36, "a": 1, "b": 3},
+                                {"id": True, "a": 2, "b": 4}])
+        with self.assertRaises(csv_to_json.JoinError):
+            csv_to_json.join_rows([], ["id"], [], ["code"], "id")
+
+    def test_delimiter_quote_and_newline_rejected(self):
+        # v1.17.0 fix: these used to exit 0 — --to-csv wrote
+        # unparseable CSV (delimiter == quote/terminator) and
+        # CSV input silently merged every column into one.
+        path = self.dir / "data.json"
+        path.write_text('[{"a": 1, "b": 2}]\n', encoding="utf-8")
+        for delim in ('"', "\n", "\r"):
+            code, out, err = run_cli(str(path), "--to-csv",
+                                     "--delimiter", delim)
+            self.assertEqual(code, 2, msg=f"{delim!r}: {err}")
+            self.assertEqual(out, "")
+            code, out, err = run_cli(str(self.people),
+                                     "--delimiter", delim)
+            self.assertEqual(code, 2, msg=f"{delim!r}: {err}")
+        # Ordinary delimiters still work in both directions.
+        code, out, err = run_cli(str(path), "--to-csv",
+                                 "--delimiter", "\t")
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(out.splitlines()[0], "a\tb")
+
+
 if __name__ == "__main__":
     unittest.main()
